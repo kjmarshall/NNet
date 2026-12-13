@@ -33,6 +33,7 @@ class NetworkTrainer {
     using LossFnType = LossFunction<NumericTraitsType, LossFun>;
     using SamplePair = std::pair<VectorXType, VectorXType>;
     using BatchCallback = std::function<void(std::size_t batchIndex, std::size_t numBatches, NumericType batchLoss)>;
+    using PostBackwardHook = std::function<void(NetworkType&)>;
 
     explicit NetworkTrainer(NetworkType& network, OptimizerType& optimizer,
                             LossFun<NumericTraitsType> lossFun = LossFun<NumericTraitsType>{})
@@ -50,6 +51,11 @@ class NetworkTrainer {
     [[nodiscard]] OptimizerType const& optimizer() const noexcept { return mOptimizer; }
     [[nodiscard]] LossFnType const& lossFunction() const noexcept { return mLossFn; }
 
+    /// Registers an optional hook invoked after backward() and before the optimizer step
+    /// (e.g. gradient clipping via clipGradNorm or clipGradValue).
+    void setPostBackwardHook(PostBackwardHook hook) { mPostBackwardHook = std::move(hook); }
+    void clearPostBackwardHook() noexcept { mPostBackwardHook = {}; }
+
     /// Stateless evaluation over a batch without modifying layer caches or optimizer state.
     [[nodiscard]] NumericType evaluateLoss(MatrixXType const& inputs, MatrixXType const& targets) const {
         const MatrixXType outputs = mNetwork.predict(inputs);
@@ -65,6 +71,9 @@ class NetworkTrainer {
         const NumericType batchLoss = mLossFn.loss(outputs, targets);
         const MatrixXType grad = mLossFn.gradLoss(outputs, targets);
         (void)mNetwork.backward(grad);
+        if (mPostBackwardHook) {
+            mPostBackwardHook(mNetwork);
+        }
         scope.commit();
         mOptimizer.zeroGrad(mNetwork);
         return batchLoss;
@@ -135,6 +144,7 @@ class NetworkTrainer {
     NetworkType& mNetwork;
     OptimizerType& mOptimizer;
     LossFnType mLossFn;
+    PostBackwardHook mPostBackwardHook;
 };
 
 } // namespace nnet

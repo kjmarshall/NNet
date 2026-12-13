@@ -191,6 +191,54 @@ TEST(Initializers, DeterministicSeedingAndRandomIntBounds) {
     EXPECT_THROW((void)floatInit.randomInt(5, 5), std::invalid_argument);
 }
 
+TEST(Initializers, SirenInitializerBoundsAutoModeAndDeterminism) {
+    constexpr std::size_t fanInFirst = 4;
+    constexpr std::size_t fanInHidden = 64;
+    constexpr double omega0 = 30.0;
+    const double expectedFirstBound = 1.0 / static_cast<double>(fanInFirst);
+    const double expectedHiddenBound = std::sqrt(6.0 / static_cast<double>(fanInHidden)) / omega0;
+
+    nnet::SirenInitializer<Traits> autoInit(42ULL, omega0);
+    MatrixXd wFirst(200, fanInFirst);
+    MatrixXd wHidden(200, fanInHidden);
+    autoInit.initWeightMat(wFirst, fanInFirst, 200);
+    autoInit.initWeightMat(wHidden, fanInHidden, 200);
+
+    EXPECT_LE(wFirst.cwiseAbs().maxCoeff(), expectedFirstBound);
+    EXPECT_GT(wFirst.cwiseAbs().maxCoeff(), 0.8 * expectedFirstBound);
+    EXPECT_LE(wHidden.cwiseAbs().maxCoeff(), expectedHiddenBound);
+    EXPECT_GT(wHidden.cwiseAbs().maxCoeff(), 0.8 * expectedHiddenBound);
+
+    // Uniform(-b, b) variance is b^2 / 3.
+    const double hiddenVar = (wHidden.array() - wHidden.mean()).square().mean();
+    const double expectedHiddenVar = (expectedHiddenBound * expectedHiddenBound) / 3.0;
+    EXPECT_NEAR(hiddenVar, expectedHiddenVar, expectedHiddenVar * 0.08);
+
+    // Explicit FIRST_LAYER / HIDDEN_LAYER modes and reset().
+    nnet::SirenInitializer<Traits> firstOnly(99ULL, omega0, nnet::SirenLayerMode::FIRST_LAYER);
+    MatrixXd w1(50, fanInHidden);
+    MatrixXd w2(50, fanInHidden);
+    firstOnly.initWeightMat(w1, fanInHidden, 50);
+    firstOnly.initWeightMat(w2, fanInHidden, 50);
+    EXPECT_LE(w1.cwiseAbs().maxCoeff(), 1.0 / static_cast<double>(fanInHidden));
+    EXPECT_LE(w2.cwiseAbs().maxCoeff(), 1.0 / static_cast<double>(fanInHidden));
+
+    nnet::SirenInitializer<Traits> hiddenOnly(99ULL, omega0, nnet::SirenLayerMode::HIDDEN_LAYER);
+    MatrixXd wh(50, fanInHidden);
+    hiddenOnly.initWeightMat(wh, fanInHidden, 50);
+    EXPECT_LE(wh.cwiseAbs().maxCoeff(), expectedHiddenBound);
+
+    autoInit.reset();
+    MatrixXd wFirstAgain(100, fanInFirst);
+    autoInit.initWeightMat(wFirstAgain, fanInFirst, 100);
+    EXPECT_GT(wFirstAgain.cwiseAbs().maxCoeff(), expectedHiddenBound);
+    EXPECT_LE(wFirstAgain.cwiseAbs().maxCoeff(), expectedFirstBound);
+
+    EXPECT_THROW((nnet::SirenInitializer<Traits>(0.0)), std::invalid_argument);
+    EXPECT_THROW((nnet::SirenInitializer<Traits>(30.0, nnet::SirenLayerMode::AUTO, 0.0)), std::invalid_argument);
+    EXPECT_THROW(autoInit.initWeightMat(wFirst, 0, 10), std::invalid_argument);
+}
+
 TEST(NeuralNetwork, RejectsNullAndMismatchedLayers) {
     nnet::NeuralNetwork<Traits> net;
     EXPECT_THROW(net.addLayer(nullptr), std::invalid_argument);

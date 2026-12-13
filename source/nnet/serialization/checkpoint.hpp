@@ -2,6 +2,7 @@
 
 #include "networks/neural-network.hpp"
 #include "optimizers/base-optimizer.hpp"
+#include "optimizers/lr-scheduler.hpp"
 #include "serialization/layer-factory.hpp"
 #include "serialization/safetensors.hpp"
 #include "utils/concepts.hpp"
@@ -24,6 +25,7 @@ constexpr char const* SUPPORTED_FORMAT_VERSION = "1";
 constexpr char const* META_DTYPE = "nnet.dtype";
 constexpr char const* META_ARCHITECTURE = "nnet.architecture";
 constexpr char const* META_OPTIMIZER = "nnet.optimizer";
+constexpr char const* META_SCHEDULER = "nnet.scheduler";
 constexpr char const* OPT_PREFIX = "opt.";
 
 inline void validateFormatVersion(safetensors::SafetensorsFile const& file) {
@@ -80,11 +82,13 @@ template <NumericTraitsLike NumericTraitsType>
 
 template <NumericTraitsLike NumericTraitsType>
 void applyCheckpointFromFile(NeuralNetwork<NumericTraitsType>& network, BaseOptimizer<NumericTraitsType>& optimizer,
-                             safetensors::SafetensorsFile const& file) {
+                             safetensors::SafetensorsFile const& file,
+                             BaseLRScheduler<NumericTraitsType>* scheduler = nullptr) {
     using NumericType = typename NumericTraitsType::NumericType;
     validateFormatVersion(file);
 
-    // Stage 1: Validate and unpack all model weights and optimizer state before mutating anything.
+    // Stage 1: Validate and unpack all model weights, optimizer state, and optional scheduler metadata
+    // before mutating any object (strong exception safety).
     const auto unpackedWeights = unpackModelTensors(network, file);
 
     auto const optIt = file.metadata.find(META_OPTIMIZER);
@@ -92,6 +96,16 @@ void applyCheckpointFromFile(NeuralNetwork<NumericTraitsType>& network, BaseOpti
         throw std::runtime_error("Checkpoint does not contain optimizer metadata");
     }
     const auto optMeta = nlohmann::json::parse(optIt->second);
+
+    nlohmann::json schedMeta;
+    if (scheduler != nullptr) {
+        auto const schedIt = file.metadata.find(META_SCHEDULER);
+        if (schedIt == file.metadata.end()) {
+            throw std::runtime_error("Checkpoint does not contain scheduler metadata");
+        }
+        schedMeta = nlohmann::json::parse(schedIt->second);
+        scheduler->validateMetadata(schedMeta);
+    }
 
     typename BaseOptimizer<NumericTraitsType>::StateDict optState;
     const std::string prefix(OPT_PREFIX);
@@ -101,8 +115,11 @@ void applyCheckpointFromFile(NeuralNetwork<NumericTraitsType>& network, BaseOpti
         }
     }
 
-    // Stage 2: Load optimizer first (strongly exception-safe), then commit model weights.
+    // Stage 2: Load optimizer first (strongly exception-safe), then commit scheduler and model weights.
     optimizer.loadStateDict(optState, optMeta);
+    if (scheduler != nullptr) {
+        scheduler->loadMetadata(schedMeta);
+    }
     commitModelTensors(network, unpackedWeights);
 }
 
@@ -181,6 +198,21 @@ void saveCheckpoint(NeuralNetwork<NumericTraitsType> const& network, BaseOptimiz
 }
 
 /**
+ * Saves a full training checkpoint including learning-rate scheduler metadata
+ * into a single Safetensors file.
+ */
+template <NumericTraitsLike NumericTraitsType>
+void saveCheckpoint(NeuralNetwork<NumericTraitsType> const& network, BaseOptimizer<NumericTraitsType> const& optimizer,
+                    BaseLRScheduler<NumericTraitsType> const& scheduler, std::filesystem::path const& path,
+                    std::map<std::string, std::string> extraMetadata = {}) {
+    if (&scheduler.optimizer() != &optimizer) {
+        throw std::invalid_argument("saveCheckpoint scheduler must be bound to the supplied optimizer");
+    }
+    extraMetadata[details::META_SCHEDULER] = scheduler.metadata().dump();
+    saveCheckpoint(network, optimizer, path, std::move(extraMetadata));
+}
+
+/**
  * Restores model weights and optimizer state from a training checkpoint into an existing
  * network and optimizer. Strongly exception-safe: leaves both network and optimizer
  * untouched if validation or unpacking fails.
@@ -195,6 +227,22 @@ std::map<std::string, std::string> loadCheckpoint(NeuralNetwork<NumericTraitsTyp
 }
 
 /**
+ * Restores model weights, optimizer state, and learning-rate scheduler state from a
+ * training checkpoint. Strongly exception-safe across all three objects.
+ */
+template <NumericTraitsLike NumericTraitsType>
+std::map<std::string, std::string>
+loadCheckpoint(NeuralNetwork<NumericTraitsType>& network, BaseOptimizer<NumericTraitsType>& optimizer,
+               BaseLRScheduler<NumericTraitsType>& scheduler, std::filesystem::path const& path) {
+    if (&scheduler.optimizer() != &optimizer) {
+        throw std::invalid_argument("loadCheckpoint scheduler must be bound to the supplied optimizer");
+    }
+    const auto file = safetensors::readSafetensors(path);
+    details::applyCheckpointFromFile(network, optimizer, file, &scheduler);
+    return file.metadata;
+}
+
+/**
  * Reconstructs a NeuralNetwork from a training checkpoint and restores optimizer state
  * in a single file read.
  */
@@ -205,6 +253,24 @@ loadCheckpointModel(std::filesystem::path const& path, BaseOptimizer<NumericTrai
     const auto file = safetensors::readSafetensors(path);
     auto network = details::buildModelFromFile(file, factory);
     details::applyCheckpointFromFile(network, optimizer, file);
+    return network;
+}
+
+/**
+ * Reconstructs a NeuralNetwork from a training checkpoint and restores both optimizer
+ * and learning-rate scheduler state in a single file read.
+ */
+template <NumericTraitsLike NumericTraitsType = DoubleTraits>
+[[nodiscard]] NeuralNetwork<NumericTraitsType>
+loadCheckpointModel(std::filesystem::path const& path, BaseOptimizer<NumericTraitsType>& optimizer,
+                    BaseLRScheduler<NumericTraitsType>& scheduler,
+                    LayerFactory<NumericTraitsType> const& factory = LayerFactory<NumericTraitsType>::makeDefault()) {
+    if (&scheduler.optimizer() != &optimizer) {
+        throw std::invalid_argument("loadCheckpointModel scheduler must be bound to the supplied optimizer");
+    }
+    const auto file = safetensors::readSafetensors(path);
+    auto network = details::buildModelFromFile(file, factory);
+    details::applyCheckpointFromFile(network, optimizer, file, &scheduler);
     return network;
 }
 

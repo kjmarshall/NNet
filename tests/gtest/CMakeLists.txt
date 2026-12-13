@@ -1,10 +1,12 @@
 add_executable(nnet-tests
     test_activations.cpp
     test_data_handlers.cpp
+    test_evaluation_and_early_stopping.cpp
     test_layers_and_init.cpp
     test_losses.cpp
     test_optimizers.cpp
     test_safetensors.cpp
+    test_schedulers_and_clipping.cpp
     test_training_and_convergence.cpp
 )
 

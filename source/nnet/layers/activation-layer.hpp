@@ -294,6 +294,79 @@ template <NumericTraitsLike NumericTraitsType> struct GELUActivation {
     [[nodiscard]] bool operator==(GELUActivation const&) const noexcept = default;
 };
 
+/**
+ * SiLU / Swish activation: f(x) = x * sigmoid(x).
+ * Uses overflow- and cancellation-safe sigmoid evaluation across all finite inputs.
+ */
+template <NumericTraitsLike NumericTraitsType> struct SiLUActivation {
+    using NumericType = typename NumericTraitsType::NumericType;
+    using MatrixXType = typename NumericTraitsType::MatrixXType;
+
+    [[nodiscard]] static constexpr std::string_view typeName() noexcept { return "silu"; }
+
+    [[nodiscard]] MatrixXType forward(MatrixXType const& input) const {
+        auto arr = input.array();
+        auto pos = NumericType{1} / (NumericType{1} + (-arr.cwiseMax(NumericType{0})).exp());
+        auto expNeg = arr.cwiseMin(NumericType{0}).exp();
+        auto neg = expNeg / (NumericType{1} + expNeg);
+        auto sig = (arr >= NumericType{0}).select(pos, neg);
+        return (arr * sig).matrix();
+    }
+
+    [[nodiscard]] MatrixXType backward(MatrixXType const& input, MatrixXType const& /*output*/,
+                                       MatrixXType const& upstreamDelta) const {
+        auto arr = input.array();
+        auto expPos = (-arr.cwiseMax(NumericType{0})).exp();
+        auto expNeg = arr.cwiseMin(NumericType{0}).exp();
+        auto sig = (arr >= NumericType{0})
+                       .select(NumericType{1} / (NumericType{1} + expPos), expNeg / (NumericType{1} + expNeg));
+        auto oneMinusSig = (arr >= NumericType{0})
+                               .select(expPos / (NumericType{1} + expPos), NumericType{1} / (NumericType{1} + expNeg));
+        auto deriv = sig * (NumericType{1} + arr * oneMinusSig);
+        return (upstreamDelta.array() * deriv).matrix();
+    }
+
+    [[nodiscard]] nlohmann::json toConfig() const { return nlohmann::json::object(); }
+
+    [[nodiscard]] bool operator==(SiLUActivation const&) const noexcept = default;
+};
+
+/**
+ * Periodic sinusoidal activation for SIREN (Sitzmann et al., NeurIPS 2020):
+ *   f(x) = sin(omega0 * x),  f'(x) = omega0 * cos(omega0 * x).
+ */
+template <NumericTraitsLike NumericTraitsType> struct SinActivation {
+    using NumericType = typename NumericTraitsType::NumericType;
+    using MatrixXType = typename NumericTraitsType::MatrixXType;
+
+    explicit SinActivation(NumericType omega0 = NumericType{1.0}) : mOmega0(omega0) {
+        if (!std::isfinite(mOmega0) || mOmega0 <= NumericType{0}) {
+            throw std::invalid_argument("SinActivation omega0 must be finite and positive, got " +
+                                        std::to_string(mOmega0));
+        }
+    }
+
+    [[nodiscard]] static constexpr std::string_view typeName() noexcept { return "sin"; }
+
+    [[nodiscard]] NumericType omega0() const noexcept { return mOmega0; }
+
+    [[nodiscard]] MatrixXType forward(MatrixXType const& input) const {
+        return (mOmega0 * input.array()).sin().matrix();
+    }
+
+    [[nodiscard]] MatrixXType backward(MatrixXType const& input, MatrixXType const& /*output*/,
+                                       MatrixXType const& upstreamDelta) const {
+        return (upstreamDelta.array() * mOmega0 * (mOmega0 * input.array()).cos()).matrix();
+    }
+
+    [[nodiscard]] nlohmann::json toConfig() const { return nlohmann::json{{"omega0", mOmega0}}; }
+
+    [[nodiscard]] bool operator==(SinActivation const&) const noexcept = default;
+
+  private:
+    NumericType mOmega0{NumericType{1.0}};
+};
+
 template <NumericTraitsLike NumericTraitsType> struct SoftMaxActivation {
     using NumericType = typename NumericTraitsType::NumericType;
     using MatrixXType = typename NumericTraitsType::MatrixXType;
@@ -355,11 +428,15 @@ static_assert(ActivationPolicy<PReLUActivation<DoubleTraits>, DoubleTraits>);
 static_assert(HasTrainableActivationParameters<PReLUActivation<DoubleTraits>, DoubleTraits>);
 static_assert(ActivationPolicy<ELUActivation<DoubleTraits>, DoubleTraits>);
 static_assert(ActivationPolicy<GELUActivation<DoubleTraits>, DoubleTraits>);
+static_assert(ActivationPolicy<SiLUActivation<DoubleTraits>, DoubleTraits>);
+static_assert(ActivationPolicy<SinActivation<DoubleTraits>, DoubleTraits>);
 static_assert(ActivationPolicy<SoftMaxActivation<DoubleTraits>, DoubleTraits>);
 static_assert(ActivationPolicy<LogSoftMaxActivation<DoubleTraits>, DoubleTraits>);
 
 static_assert(ActivationPolicy<IdentityActivation<FloatTraits>, FloatTraits>);
 static_assert(ActivationPolicy<ReLUActivation<FloatTraits>, FloatTraits>);
+static_assert(ActivationPolicy<SiLUActivation<FloatTraits>, FloatTraits>);
+static_assert(ActivationPolicy<SinActivation<FloatTraits>, FloatTraits>);
 static_assert(ActivationPolicy<SoftMaxActivation<FloatTraits>, FloatTraits>);
 static_assert(ActivationPolicy<LogSoftMaxActivation<FloatTraits>, FloatTraits>);
 

@@ -5,6 +5,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <functional>
@@ -50,6 +51,13 @@ template <NumericTraitsLike NumericTraitsType> class BaseInitializer {
     [[nodiscard]] RandomEngineType& randomEngine() noexcept { return mRandGen; }
 
     [[nodiscard]] NumericType random() { return mRandUniformDist(mRandGen); }
+
+    [[nodiscard]] NumericType randUniform(NumericType low, NumericType high) {
+        if (!std::isfinite(low) || !std::isfinite(high) || low > high) {
+            throw std::invalid_argument("randUniform requires finite bounds with low <= high");
+        }
+        return low + ((high - low) * random());
+    }
 
     [[nodiscard]] NumericType randBernoulli(NumericType probability) {
         return (random() < probability) ? NumericType{1} : NumericType{0};
