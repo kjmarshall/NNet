@@ -1,6 +1,6 @@
 #pragma once
 
-#include <sstream>
+#include <cstddef>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -9,10 +9,18 @@ namespace nnet::utils {
 
 [[nodiscard]] inline std::vector<std::string> split(std::string_view input, char delimiter) {
     std::vector<std::string> tokens;
-    std::string token;
-    std::istringstream tokenStream{std::string(input)};
-    while (std::getline(tokenStream, token, delimiter)) {
-        tokens.emplace_back(std::move(token));
+    if (input.empty()) {
+        return tokens;
+    }
+    std::size_t start = 0;
+    while (true) {
+        const std::size_t pos = input.find(delimiter, start);
+        if (pos == std::string_view::npos) {
+            tokens.emplace_back(input.substr(start));
+            break;
+        }
+        tokens.emplace_back(input.substr(start, pos - start));
+        start = pos + 1;
     }
     return tokens;
 }

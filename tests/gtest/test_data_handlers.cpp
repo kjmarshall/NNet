@@ -105,6 +105,7 @@ TEST(DataHandlers, RegressionLoadsTrainAndTestSplitsAndRejectsMalformedRows) {
     }
     handler.loadData(headerFile.path().string(), "", ',', /*skipHeader=*/true);
     ASSERT_EQ(handler.trainingData().size(), 2U);
+    EXPECT_TRUE(handler.testingData().empty());
     EXPECT_DOUBLE_EQ(handler.trainingData()[0].first(0), 10.0);
     EXPECT_DOUBLE_EQ(handler.trainingData()[1].second(0), 60.0);
 
@@ -116,6 +117,71 @@ TEST(DataHandlers, RegressionLoadsTrainAndTestSplitsAndRejectsMalformedRows) {
     }
     EXPECT_THROW(handler.loadData(nanFile.path().string(), "", ','), std::runtime_error);
     EXPECT_EQ(handler.trainingData().size(), 2U);
+
+    // Explicit comma delimiter must NOT silently drop empty fields (consecutive or trailing commas).
+    TempFileGuard emptyMidFile("nnet_test_reg_empty_mid.csv");
+    {
+        std::ofstream ofs(emptyMidFile.path());
+        ofs << "1.0,,2.0,3.0\n";
+    }
+    EXPECT_THROW(handler.loadData(emptyMidFile.path().string(), "", ','), std::runtime_error);
+
+    TempFileGuard emptyExactFile("nnet_test_reg_empty_exact.csv");
+    {
+        std::ofstream ofs(emptyExactFile.path());
+        ofs << "1.0,,3.0\n";
+    }
+    EXPECT_THROW(handler.loadData(emptyExactFile.path().string(), "", ','), std::runtime_error);
+
+    TempFileGuard trailingCommaFile("nnet_test_reg_trailing_comma.csv");
+    {
+        std::ofstream ofs(trailingCommaFile.path());
+        ofs << "1.0,2.0,3.0,\n";
+    }
+    EXPECT_THROW(handler.loadData(trailingCommaFile.path().string(), "", ','), std::runtime_error);
+
+    // Non-numeric and out-of-range tokens must throw std::runtime_error with file/line context.
+    TempFileGuard nonNumericFile("nnet_test_reg_non_numeric.csv");
+    {
+        std::ofstream ofs(nonNumericFile.path());
+        ofs << "abc, 2.0, 3.0\n";
+    }
+    try {
+        handler.loadData(nonNumericFile.path().string(), "", ',');
+        FAIL() << "Expected std::runtime_error for non-numeric token";
+    } catch (std::runtime_error const& err) {
+        const std::string msg = err.what();
+        EXPECT_NE(msg.find("line 1"), std::string::npos);
+        EXPECT_NE(msg.find(nonNumericFile.path().filename().string()), std::string::npos);
+    }
+
+    TempFileGuard overflowFile("nnet_test_reg_overflow.csv");
+    {
+        std::ofstream ofs(overflowFile.path());
+        ofs << "1e500, 2.0, 3.0\n";
+    }
+    EXPECT_THROW(handler.loadData(overflowFile.path().string(), "", ','), std::runtime_error);
+
+    // FloatTraits must reject values finite in double that overflow float.
+    TempFileGuard floatOverflowFile("nnet_test_reg_float_overflow.csv");
+    {
+        std::ofstream ofs(floatOverflowFile.path());
+        ofs << "1e100, 2.0, 3.0\n";
+    }
+    nnet::RegressionDataHandler<nnet::FloatTraits> floatHandler(2, 1);
+    EXPECT_THROW(floatHandler.loadData(floatOverflowFile.path().string(), "", ','), std::runtime_error);
+
+    // Whitespace-delimited files still collapse multiple spaces cleanly.
+    TempFileGuard wsFile("nnet_test_reg_whitespace.txt");
+    {
+        std::ofstream ofs(wsFile.path());
+        ofs << "  1.5    -2.5   4.0  \n";
+    }
+    handler.loadData(wsFile.path().string(), "", ' ');
+    ASSERT_EQ(handler.trainingData().size(), 1U);
+    EXPECT_DOUBLE_EQ(handler.trainingData()[0].first(0), 1.5);
+    EXPECT_DOUBLE_EQ(handler.trainingData()[0].first(1), -2.5);
+    EXPECT_DOUBLE_EQ(handler.trainingData()[0].second(0), 4.0);
 }
 
 TEST(DataHandlers, StandardScalerFitTransformInverseConstantAndJsonRoundTrip) {
@@ -180,6 +246,56 @@ TEST(DataHandlers, StandardScalerFitTransformInverseConstantAndJsonRoundTrip) {
     auto badJson = json;
     badJson["scale"][0] = -1.0;
     EXPECT_THROW((void)nnet::StandardScaler<Traits>::fromJson(badJson), std::invalid_argument);
+}
+
+TEST(DataHandlers, StandardScalerHandlesExtremeScalesAndFloatConstantFeatures) {
+    // DoubleTraits: 1e200 values would overflow naive (x - mean)^2 to Inf.
+    // Analytical oracle for [1, 2, 3, 4] * 1e200: mean = 2.5e200, std = sqrt(1.25)*1e200,
+    // z-scores = [-3/sqrt(5), -1/sqrt(5), 1/sqrt(5), 3/sqrt(5)].
+    using MatrixXd = Traits::MatrixXType;
+    MatrixXd extremeDouble(2, 4);
+    extremeDouble << 1e200, 2e200, 3e200, 4e200, 1e200, 1e200, 1e200, 1e200;
+
+    nnet::StandardScaler<Traits> doubleScaler;
+    const MatrixXd scaledDouble = doubleScaler.fitTransform(extremeDouble);
+    ASSERT_TRUE(scaledDouble.allFinite());
+    const double invSqrt5 = 1.0 / std::sqrt(5.0);
+    EXPECT_NEAR(scaledDouble(0, 0), -3.0 * invSqrt5, 1e-12);
+    EXPECT_NEAR(scaledDouble(0, 1), -1.0 * invSqrt5, 1e-12);
+    EXPECT_NEAR(scaledDouble(0, 2), 1.0 * invSqrt5, 1e-12);
+    EXPECT_NEAR(scaledDouble(0, 3), 3.0 * invSqrt5, 1e-12);
+    EXPECT_DOUBLE_EQ(doubleScaler.scale()(1), 1.0);
+    EXPECT_DOUBLE_EQ(doubleScaler.mean()(1), 1e200);
+    EXPECT_TRUE(scaledDouble.row(1).isZero(0.0));
+    const MatrixXd restoredDouble = doubleScaler.inverseTransform(scaledDouble);
+    EXPECT_LT(((restoredDouble - extremeDouble).cwiseAbs().array() / 1e200).maxCoeff(), 1e-12);
+
+    // FloatTraits: 1e25f overflows naive float squaring; repeated 1000.1f checks constant-feature stability.
+    // Analytical oracle for [1..7] * 1e25f: mean = 4e25f, std = 2e25f, z = [-1.5, -1, -0.5, 0, 0.5, 1, 1.5].
+    using MatrixXf = nnet::FloatTraits::MatrixXType;
+    MatrixXf extremeFloat(2, 7);
+    extremeFloat << 1e25F, 2e25F, 3e25F, 4e25F, 5e25F, 6e25F, 7e25F, 1000.1F, 1000.1F, 1000.1F, 1000.1F, 1000.1F,
+        1000.1F, 1000.1F;
+
+    nnet::StandardScaler<nnet::FloatTraits> floatScaler;
+    const MatrixXf scaledFloat = floatScaler.fitTransform(extremeFloat);
+    ASSERT_TRUE(scaledFloat.allFinite());
+    for (Eigen::Index c = 0; c < 7; ++c) {
+        const float expectedZ = (static_cast<float>(c) - 3.0F) * 0.5F;
+        EXPECT_NEAR(scaledFloat(0, c), expectedZ, 1e-5F);
+        EXPECT_FLOAT_EQ(scaledFloat(1, c), 0.0F);
+    }
+    EXPECT_FLOAT_EQ(floatScaler.mean()(1), 1000.1F);
+    EXPECT_FLOAT_EQ(floatScaler.scale()(1), 1.0F);
+
+    // Overflow during transform() must throw std::overflow_error rather than returning Inf.
+    MatrixXd tinyScale(1, 2);
+    tinyScale << 0.0, 2e-200;
+    nnet::StandardScaler<Traits> tinyScaler(1e-300);
+    tinyScaler.fit(tinyScale);
+    MatrixXd hugeInput(1, 1);
+    hugeInput << 1e200;
+    EXPECT_THROW((void)tinyScaler.transform(hugeInput), std::overflow_error);
 }
 
 TEST(DataHandlers, BinaryClassificationEndToEndWithStandardScalerAndBCE) {

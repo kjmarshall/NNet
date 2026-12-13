@@ -3,6 +3,7 @@
 #include "utils/concepts.hpp"
 #include "utils/numeric-traits.hpp"
 
+#include <algorithm>
 #include <cmath>
 #include <concepts>
 #include <cstddef>
@@ -10,6 +11,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -30,7 +32,11 @@ template <NumericTraitsLike NumericTraitsType = DoubleTraits> class StandardScal
     using MatrixXType = typename NumericTraitsType::MatrixXType;
     using SamplePair = std::pair<VectorXType, VectorXType>;
 
-    explicit StandardScaler(NumericType eps = NumericType{1e-12}) : mEps(eps) {
+    [[nodiscard]] static constexpr NumericType defaultEps() noexcept {
+        return std::is_same_v<NumericType, float> ? static_cast<NumericType>(1e-6) : static_cast<NumericType>(1e-12);
+    }
+
+    explicit StandardScaler(NumericType eps = defaultEps()) : mEps(eps) {
         if (!std::isfinite(mEps) || mEps <= NumericType{0}) {
             throw std::invalid_argument("StandardScaler requires finite positive eps");
         }
@@ -61,9 +67,71 @@ template <NumericTraitsLike NumericTraitsType = DoubleTraits> class StandardScal
             throw std::invalid_argument("StandardScaler::fit requires finite values");
         }
 
-        VectorXType newMean = data.rowwise().mean();
-        const VectorXType newStd = (data.colwise() - newMean).array().square().rowwise().mean().sqrt().matrix();
-        VectorXType newScale = (newStd.array() > mEps).select(newStd.array(), NumericType{1}).matrix();
+        const Eigen::Index featureCount = data.rows();
+        const Eigen::Index sampleCount = data.cols();
+        const VectorXType rowMin = data.rowwise().minCoeff();
+        const VectorXType rowMax = data.rowwise().maxCoeff();
+
+        VectorXType newMean = VectorXType::Zero(featureCount);
+        VectorXType newScale = VectorXType::Ones(featureCount);
+        std::vector<int> scaleExps(static_cast<std::size_t>(featureCount), 0);
+        std::vector<bool> isConstant(static_cast<std::size_t>(featureCount), false);
+        for (Eigen::Index row = 0; row < featureCount; ++row) {
+            const auto idx = static_cast<std::size_t>(row);
+            if (rowMin(row) == rowMax(row)) {
+                newMean(row) = rowMin(row);
+                newScale(row) = NumericType{1};
+                isConstant[idx] = true;
+            } else {
+                const NumericType maxAbs = std::max(std::abs(rowMin(row)), std::abs(rowMax(row)));
+                int exp = 0;
+                (void)std::frexp(maxAbs, &exp);
+                scaleExps[idx] = exp - 1;
+            }
+        }
+
+        // Exponent-scaled two-pass moments keep every intermediate value bounded in (-2, 2),
+        // avoiding squaring/sum overflow for extreme finite inputs without losing mantissa bits.
+        VectorXType scaledMean = VectorXType::Zero(featureCount);
+        for (Eigen::Index col = 0; col < sampleCount; ++col) {
+            for (Eigen::Index row = 0; row < featureCount; ++row) {
+                const auto idx = static_cast<std::size_t>(row);
+                if (!isConstant[idx]) {
+                    scaledMean(row) += std::ldexp(data(row, col), -scaleExps[idx]);
+                }
+            }
+        }
+        const auto invSamples = static_cast<NumericType>(sampleCount);
+        for (Eigen::Index row = 0; row < featureCount; ++row) {
+            const auto idx = static_cast<std::size_t>(row);
+            if (!isConstant[idx]) {
+                scaledMean(row) /= invSamples;
+                newMean(row) = std::ldexp(scaledMean(row), scaleExps[idx]);
+            }
+        }
+
+        VectorXType scaledSqSum = VectorXType::Zero(featureCount);
+        for (Eigen::Index col = 0; col < sampleCount; ++col) {
+            for (Eigen::Index row = 0; row < featureCount; ++row) {
+                const auto idx = static_cast<std::size_t>(row);
+                if (!isConstant[idx]) {
+                    const NumericType diff = std::ldexp(data(row, col), -scaleExps[idx]) - scaledMean(row);
+                    scaledSqSum(row) += diff * diff;
+                }
+            }
+        }
+        for (Eigen::Index row = 0; row < featureCount; ++row) {
+            const auto idx = static_cast<std::size_t>(row);
+            if (!isConstant[idx]) {
+                const NumericType scaledStd = std::sqrt(scaledSqSum(row) / invSamples);
+                const NumericType featureStd = std::ldexp(scaledStd, scaleExps[idx]);
+                newScale(row) = (featureStd > mEps) ? featureStd : NumericType{1};
+            }
+        }
+
+        if (!newMean.allFinite() || !newScale.allFinite()) {
+            throw std::overflow_error("StandardScaler::fit produced non-finite statistics");
+        }
 
         mMean = std::move(newMean);
         mScale = std::move(newScale);
@@ -85,9 +153,15 @@ template <NumericTraitsLike NumericTraitsType = DoubleTraits> class StandardScal
         validateTransformInput(data, "transform");
         if constexpr (Derived::ColsAtCompileTime == 1) {
             VectorXType out = ((data - mMean).array() / mScale.array()).matrix();
+            if (!out.allFinite()) {
+                throw std::overflow_error("StandardScaler::transform overflowed to non-finite values");
+            }
             return out;
         } else {
             MatrixXType out = ((data.colwise() - mMean).array().colwise() / mScale.array()).matrix();
+            if (!out.allFinite()) {
+                throw std::overflow_error("StandardScaler::transform overflowed to non-finite values");
+            }
             return out;
         }
     }
@@ -99,9 +173,15 @@ template <NumericTraitsLike NumericTraitsType = DoubleTraits> class StandardScal
         validateTransformInput(scaled, "inverseTransform");
         if constexpr (Derived::ColsAtCompileTime == 1) {
             VectorXType out = (scaled.array() * mScale.array()).matrix() + mMean;
+            if (!out.allFinite()) {
+                throw std::overflow_error("StandardScaler::inverseTransform overflowed to non-finite values");
+            }
             return out;
         } else {
             MatrixXType out = (scaled.array().colwise() * mScale.array()).matrix().colwise() + mMean;
+            if (!out.allFinite()) {
+                throw std::overflow_error("StandardScaler::inverseTransform overflowed to non-finite values");
+            }
             return out;
         }
     }

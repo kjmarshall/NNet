@@ -53,21 +53,33 @@ class RegressionDataHandler final
         }
 
         this->trainingData().swap(parsedTrain);
-        if (!testingDataPath.empty()) {
-            this->testingData().swap(parsedTest);
-        }
+        this->testingData().swap(parsedTest);
     }
 
   private:
     [[nodiscard]] static NumericType parseStrictNumber(std::string const& token, std::size_t lineNumber,
                                                        std::string const& dataFilePath) {
+        if (token.empty()) {
+            throw std::runtime_error("Missing numeric token at line " + std::to_string(lineNumber) + " in " +
+                                     dataFilePath);
+        }
         std::size_t consumed = 0;
-        const double value = std::stod(token, &consumed);
-        if (consumed != token.size() || !std::isfinite(value)) {
+        double value = 0.0;
+        try {
+            value = std::stod(token, &consumed);
+        } catch (std::invalid_argument const&) {
+            throw std::runtime_error("Invalid numeric token '" + token + "' at line " + std::to_string(lineNumber) +
+                                     " in " + dataFilePath);
+        } catch (std::out_of_range const&) {
+            throw std::runtime_error("Out-of-range numeric token '" + token + "' at line " +
+                                     std::to_string(lineNumber) + " in " + dataFilePath);
+        }
+        const auto casted = static_cast<NumericType>(value);
+        if (consumed != token.size() || !std::isfinite(value) || !std::isfinite(casted)) {
             throw std::runtime_error("Invalid numeric token '" + token + "' at line " + std::to_string(lineNumber) +
                                      " in " + dataFilePath);
         }
-        return static_cast<NumericType>(value);
+        return casted;
     }
     void loadDataFile(std::string const& dataFilePath, char delimiter, bool skipHeader,
                       VectorDataPairType& dataVec) const {
@@ -92,9 +104,10 @@ class RegressionDataHandler final
             }
 
             std::vector<std::string> tokens;
+            const bool collapseEmpty = (delimiter == ' ');
             for (auto const& raw : utils::split(trimmed, delimiter)) {
                 const std::string tok = utils::trim(raw);
-                if (!tok.empty()) {
+                if (!collapseEmpty || !tok.empty()) {
                     tokens.push_back(tok);
                 }
             }
