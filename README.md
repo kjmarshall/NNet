@@ -91,11 +91,16 @@ All layers inherit `nnet::BaseLayer<NumericTraitsType>` ([source/nnet/layers/bas
 - `predict(input) const` — stateless batched inference (does not mutate caches).
 - `forward(input)` — batched forward pass caching quantities required for backpropagation.
 - `backward(upstreamDelta)` — computes input sensitivity and accumulates parameter gradients.
-- `parameters()` / `constParameters()` — returns zero-copy `ParameterView` descriptors ([source/nnet/layers/parameter-view.hpp](./source/nnet/layers/parameter-view.hpp)) tagged with `ParamKind` (`WEIGHT`, `BIAS`, `ACTIVATION_PARAM`), so optimizers, initializers, and checkpointing operate uniformly without downcasting layers.
+- `parameters()` / `constParameters()` — returns zero-copy `ParameterView` descriptors ([source/nnet/layers/parameter-view.hpp](./source/nnet/layers/parameter-view.hpp)) tagged with `ParamKind` (`WEIGHT`, `BIAS`, `ACTIVATION_PARAM`, `NORM_PARAM`), so optimizers, initializers, and checkpointing operate uniformly without downcasting layers.
+- `buffers()` / `constBuffers()` — returns zero-copy `BufferView` descriptors for non-trainable persistent state (e.g., `BatchNorm1dLayer` `running_mean` and `running_var`), automatically persisted in Safetensors checkpoints and `EarlyStopping` snapshots.
 
-#### Fully Connected Layer
+#### Fully Connected, Normalization, Dropout & Residual Layers
 
-`nnet::FullyConnectedLayer<Traits>` ([source/nnet/layers/fully-connected-layer.hpp](./source/nnet/layers/fully-connected-layer.hpp)) computes $Y = W X + b$ with separate weight matrix $W \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$ and bias vector $b \in \mathbb{R}^{d_{\text{out}}}$ (matching PyTorch's `nn.Linear` layout and ensuring weight decay skips biases).
+- `nnet::FullyConnectedLayer<Traits>` ([source/nnet/layers/fully-connected-layer.hpp](./source/nnet/layers/fully-connected-layer.hpp)) — computes $Y = W X + b$ with separate weight matrix $W \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$ and bias vector $b \in \mathbb{R}^{d_{\text{out}}}$ (matching PyTorch's `nn.Linear` layout and ensuring weight decay skips biases).
+- `nnet::LayerNormLayer<Traits>(numFeatures, eps)` ([source/nnet/layers/normalization-layer.hpp](./source/nnet/layers/normalization-layer.hpp)) — per-sample feature normalization with learnable $\gamma, \beta$ (`ParamKind::NORM_PARAM`, excluded from weight decay). Works at any batch size including `batchSize = 1` online learning.
+- `nnet::BatchNorm1dLayer<Traits>(numFeatures, eps, momentum)` ([source/nnet/layers/normalization-layer.hpp](./source/nnet/layers/normalization-layer.hpp)) — per-feature batch normalization updating `running_mean` and Bessel-corrected `running_var` buffers during `forward()` (`batchSize >= 2`) and normalizing with running buffers during stateless `predict()` (`batchSize >= 1`, no global train/eval toggle needed).
+- `nnet::DropoutLayer<Traits>(numFeatures, dropProb, seed)` ([source/nnet/layers/dropout-layer.hpp](./source/nnet/layers/dropout-layer.hpp)) — inverted dropout scaling by $1/(1 - p)$ in `forward()`/`backward()` and deterministic identity pass in `predict()`.
+- `nnet::ResidualBlock<Traits>(blockLayers, shortcut)` ([source/nnet/layers/residual-block.hpp](./source/nnet/layers/residual-block.hpp)) — wraps an owned sequence $F(x)$ and outputs $\text{shortcut}(x) + F(x)$ with an identity shortcut when dimensions match or an automatic learnable `FullyConnectedLayer` projection shortcut when dimensions differ, exposing nested parameters and buffers recursively (`block.<i>.*`, `shortcut.*`).
 
 ```cpp
 net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(784, 300, nnet::LayerType::INPUT);
@@ -263,11 +268,12 @@ NNet replaces Boost.Serialization with a spec-compliant **Safetensors** implemen
 
 ## Testing & Numerical Verification
 
-The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 52 tests via `ctest` and `nix flake check`:
+The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 58 tests via `ctest` and `nix flake check`:
 
 - [test_activations.cpp](./tests/gtest/test_activations.cpp) — central finite-difference VJP checks for all 13 activations (including `SiLU` and `Sin`/SIREN), `PReLU` $\partial L / \partial \alpha$ gradient check, and extreme-value overflow stability.
 - [test_losses.cpp](./tests/gtest/test_losses.cpp) — finite-difference gradient checks and boundary-clamping safety for all 4 loss functions.
 - [test_layers_and_init.cpp](./tests/gtest/test_layers_and_init.cpp) — `FullyConnectedLayer` and deep multi-layer end-to-end finite-difference checks over all parameters and inputs, plus Glorot, He, and SIREN initializer variance/bound verification.
+- [test_norm_dropout_residual.cpp](./tests/gtest/test_norm_dropout_residual.cpp) — central finite-difference checks for `LayerNormLayer` (including `batchSize = 1`), `BatchNorm1dLayer` (plus EMA running stats and `predict()`), `DropoutLayer` expected-value/mask/identity checks, `ResidualBlock` (identity & projection shortcuts + nested buffers), Safetensors buffer round-trip & strong exception safety, and deep ResNet convergence.
 - [test_optimizers.cpp](./tests/gtest/test_optimizers.cpp) — exact 2-step analytical checks for all 7 optimizers, AdamW bias exclusion, and Nesterov RAII exception rollback.
 - [test_schedulers_and_clipping.cpp](./tests/gtest/test_schedulers_and_clipping.cpp) — exact LR trajectories for `StepLR`, `ExponentialLR`, `CosineAnnealingLR`, `WarmupScheduler` composition, and `ReduceLROnPlateau` (plus metadata resume parity), overflow-safe `clipGradNorm`, `clipGradValue`, and `NetworkTrainer` post-backward hook exception safety.
 - [test_evaluation_and_early_stopping.cpp](./tests/gtest/test_evaluation_and_early_stopping.cpp) — multiclass & binary `accuracy` / `confusionMatrix`, `r2Score` / `mae` / `rmse`, deterministic `trainValidationSplit`, `EarlyStopping` trigger/restore/best-checkpoint behavior, and end-to-end SIREN 2D field convergence.
@@ -285,8 +291,8 @@ The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 52 tests via `ctes
   - ~~Safetensors model, optimizer, and LR-scheduler checkpointing (resumable / online training)~~
   - ~~Adam / AdamW, bias-excluded weight regularization, composable LR schedulers, and gradient clipping~~
   - ~~Evaluation metrics (`accuracy`, `confusionMatrix`, `r2Score`, `mae`, `rmse`), train/val split, `EarlyStopping`, and scientific-ML activations (`SiLU`, SIREN `Sin` + `SirenInitializer`)~~
+  - ~~Normalization, regularization, and residual blocks: `LayerNormLayer`, `BatchNorm1dLayer` (with non-trainable `buffers()` persisted in Safetensors), `DropoutLayer`, and `ResidualBlock`~~
   - ~~Comprehensive exception handling and numerical finite-difference test suite~~
 - Planned (see [docs/roadmap.md](./docs/roadmap.md)):
-  - Normalization, regularization, and residual blocks: `LayerNorm`, `BatchNorm1d` (with non-trainable `buffers()`), `Dropout`, `ResidualBlock`
   - Pragmatic `im2col` `Conv2D`, `MaxPool2D`, `AvgPool2D`
   - Arbitrary-rank `Tensor<T>` and reverse-mode autodiff DAG (Phase 5)

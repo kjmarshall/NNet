@@ -35,33 +35,57 @@ inline void validateFormatVersion(safetensors::SafetensorsFile const& file) {
     }
 }
 
-template <NumericTraitsLike NumericTraitsType>
-[[nodiscard]] std::vector<typename NumericTraitsType::MatrixXType>
-unpackModelTensors(NeuralNetwork<NumericTraitsType> const& network, safetensors::SafetensorsFile const& file,
-                   std::string const& prefix = "") {
-    using NumericType = typename NumericTraitsType::NumericType;
+template <NumericTraitsLike NumericTraitsType> struct UnpackedModelState {
     using MatrixXType = typename NumericTraitsType::MatrixXType;
+    std::vector<MatrixXType> params;
+    std::vector<MatrixXType> buffers;
+};
+
+template <NumericTraitsLike NumericTraitsType>
+[[nodiscard]] UnpackedModelState<NumericTraitsType> unpackModelTensors(NeuralNetwork<NumericTraitsType> const& network,
+                                                                       safetensors::SafetensorsFile const& file,
+                                                                       std::string const& prefix = "") {
+    using NumericType = typename NumericTraitsType::NumericType;
 
     const auto params = network.namedConstParameters();
-    std::vector<MatrixXType> unpacked;
-    unpacked.reserve(params.size());
+    const auto buffers = network.namedConstBuffers();
+    UnpackedModelState<NumericTraitsType> unpacked;
+    unpacked.params.reserve(params.size());
+    unpacked.buffers.reserve(buffers.size());
+
     for (auto const& param : params) {
         const std::string key = prefix + param.name;
         auto const it = file.tensors.find(key);
         if (it == file.tensors.end()) {
             throw std::runtime_error("Checkpoint missing required model parameter tensor: " + key);
         }
-        unpacked.push_back(safetensors::unpackMatrix<NumericType>(it->second, param.value.rows(), param.value.cols()));
+        unpacked.params.push_back(
+            safetensors::unpackMatrix<NumericType>(it->second, param.value.rows(), param.value.cols()));
     }
+
+    for (auto const& buffer : buffers) {
+        const std::string key = prefix + buffer.name;
+        auto const it = file.tensors.find(key);
+        if (it == file.tensors.end()) {
+            throw std::runtime_error("Checkpoint missing required model state buffer tensor: " + key);
+        }
+        unpacked.buffers.push_back(
+            safetensors::unpackMatrix<NumericType>(it->second, buffer.value.rows(), buffer.value.cols()));
+    }
+
     return unpacked;
 }
 
 template <NumericTraitsLike NumericTraitsType>
 void commitModelTensors(NeuralNetwork<NumericTraitsType>& network,
-                        std::vector<typename NumericTraitsType::MatrixXType> const& unpacked) {
+                        UnpackedModelState<NumericTraitsType> const& unpacked) {
     auto params = network.namedParameters();
     for (std::size_t i = 0; i < params.size(); ++i) {
-        params[i].value = unpacked[i];
+        params[i].value = unpacked.params[i];
+    }
+    auto buffers = network.namedBuffers();
+    for (std::size_t i = 0; i < buffers.size(); ++i) {
+        buffers[i].value = unpacked.buffers[i];
     }
 }
 
@@ -142,6 +166,9 @@ void saveModel(NeuralNetwork<NumericTraitsType> const& network, std::filesystem:
     for (auto const& param : network.namedConstParameters()) {
         file.tensors.emplace(param.name, safetensors::packMatrix<NumericType>(param.value, param.shape));
     }
+    for (auto const& buffer : network.namedConstBuffers()) {
+        file.tensors.emplace(buffer.name, safetensors::packMatrix<NumericType>(buffer.value, buffer.shape));
+    }
     safetensors::writeSafetensors(path, file);
 }
 
@@ -187,6 +214,9 @@ void saveCheckpoint(NeuralNetwork<NumericTraitsType> const& network, BaseOptimiz
 
     for (auto const& param : network.namedConstParameters()) {
         file.tensors.emplace(param.name, safetensors::packMatrix<NumericType>(param.value, param.shape));
+    }
+    for (auto const& buffer : network.namedConstBuffers()) {
+        file.tensors.emplace(buffer.name, safetensors::packMatrix<NumericType>(buffer.value, buffer.shape));
     }
 
     for (auto const& [stateName, stateMat] : optimizer.stateDict()) {

@@ -62,6 +62,7 @@ template <NumericTraitsLike NumericTraitsType = DoubleTraits> class EarlyStoppin
         mBadEpochs = 0;
         mHasWeightSnapshot = false;
         mBestWeights.clear();
+        mBestBuffers.clear();
     }
 
     /// Evaluates validation loss without capturing network weights. Returns true if stopping triggers.
@@ -81,10 +82,12 @@ template <NumericTraitsLike NumericTraitsType = DoubleTraits> class EarlyStoppin
         const bool improved = isImprovement(valLoss);
         if (improved) {
             auto snapshot = snapshotWeights(network);
+            auto bufSnapshot = snapshotBuffers(network);
             if (mCheckpointPath.has_value()) {
                 saveModel(network, *mCheckpointPath, {{"best_val_loss", std::to_string(valLoss)}});
             }
             mBestWeights = std::move(snapshot);
+            mBestBuffers = std::move(bufSnapshot);
             mHasWeightSnapshot = true;
         }
         commitStepState(valLoss, nextStep, improved);
@@ -99,10 +102,12 @@ template <NumericTraitsLike NumericTraitsType = DoubleTraits> class EarlyStoppin
         const bool improved = isImprovement(valLoss);
         if (improved) {
             auto snapshot = snapshotWeights(network);
+            auto bufSnapshot = snapshotBuffers(network);
             if (mCheckpointPath.has_value()) {
                 saveCheckpoint(network, optimizer, *mCheckpointPath, {{"best_val_loss", std::to_string(valLoss)}});
             }
             mBestWeights = std::move(snapshot);
+            mBestBuffers = std::move(bufSnapshot);
             mHasWeightSnapshot = true;
         }
         commitStepState(valLoss, nextStep, improved);
@@ -118,23 +123,29 @@ template <NumericTraitsLike NumericTraitsType = DoubleTraits> class EarlyStoppin
         const bool improved = isImprovement(valLoss);
         if (improved) {
             auto snapshot = snapshotWeights(network);
+            auto bufSnapshot = snapshotBuffers(network);
             if (mCheckpointPath.has_value()) {
                 saveCheckpoint(network, optimizer, scheduler, *mCheckpointPath,
                                {{"best_val_loss", std::to_string(valLoss)}});
             }
             mBestWeights = std::move(snapshot);
+            mBestBuffers = std::move(bufSnapshot);
             mHasWeightSnapshot = true;
         }
         commitStepState(valLoss, nextStep, improved);
         return mShouldStop;
     }
 
-    /// Restores the best captured weights into `network` with strong exception safety.
+    /// Restores the best captured weights and non-trainable buffers into `network` with strong exception safety.
     void restoreBestWeights(NetworkType& network) const {
         if (mHasWeightSnapshot) {
             auto params = network.namedParameters();
+            auto buffers = network.namedBuffers();
             if (params.size() != mBestWeights.size()) {
                 throw std::invalid_argument("EarlyStopping::restoreBestWeights parameter count mismatch");
+            }
+            if (buffers.size() != mBestBuffers.size()) {
+                throw std::invalid_argument("EarlyStopping::restoreBestWeights buffer count mismatch");
             }
             for (std::size_t i = 0; i < params.size(); ++i) {
                 if (params[i].name != mBestWeights[i].first ||
@@ -144,8 +155,19 @@ template <NumericTraitsLike NumericTraitsType = DoubleTraits> class EarlyStoppin
                                                 params[i].name);
                 }
             }
+            for (std::size_t i = 0; i < buffers.size(); ++i) {
+                if (buffers[i].name != mBestBuffers[i].first ||
+                    buffers[i].value.rows() != mBestBuffers[i].second.rows() ||
+                    buffers[i].value.cols() != mBestBuffers[i].second.cols()) {
+                    throw std::invalid_argument("EarlyStopping::restoreBestWeights buffer mismatch for " +
+                                                buffers[i].name);
+                }
+            }
             for (std::size_t i = 0; i < params.size(); ++i) {
                 params[i].value = mBestWeights[i].second;
+            }
+            for (std::size_t i = 0; i < buffers.size(); ++i) {
+                buffers[i].value = mBestBuffers[i].second;
             }
             return;
         }
@@ -193,6 +215,16 @@ template <NumericTraitsLike NumericTraitsType = DoubleTraits> class EarlyStoppin
         return snapshot;
     }
 
+    [[nodiscard]] static std::vector<std::pair<std::string, MatrixXType>> snapshotBuffers(NetworkType const& network) {
+        const auto buffers = network.namedConstBuffers();
+        std::vector<std::pair<std::string, MatrixXType>> snapshot;
+        snapshot.reserve(buffers.size());
+        for (auto const& buffer : buffers) {
+            snapshot.emplace_back(buffer.name, MatrixXType(buffer.value));
+        }
+        return snapshot;
+    }
+
     std::size_t mPatience{1};
     NumericType mMinDelta{NumericType{0}};
     std::optional<std::filesystem::path> mCheckpointPath;
@@ -204,6 +236,7 @@ template <NumericTraitsLike NumericTraitsType = DoubleTraits> class EarlyStoppin
     std::size_t mBadEpochs{0};
     bool mHasWeightSnapshot{false};
     std::vector<std::pair<std::string, MatrixXType>> mBestWeights;
+    std::vector<std::pair<std::string, MatrixXType>> mBestBuffers;
 };
 
 } // namespace nnet

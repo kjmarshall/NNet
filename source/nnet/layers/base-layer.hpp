@@ -14,7 +14,16 @@
 
 namespace nnet {
 
-enum class LayerType : unsigned char { INPUT, HIDDEN, ACTIVATION, OUTPUT, UNKNOWN };
+enum class LayerType : unsigned char {
+    INPUT,
+    HIDDEN,
+    ACTIVATION,
+    NORMALIZATION,
+    REGULARIZATION,
+    RESIDUAL,
+    OUTPUT,
+    UNKNOWN
+};
 
 [[nodiscard]] inline std::string_view toString(LayerType layerType) noexcept {
     switch (layerType) {
@@ -24,6 +33,12 @@ enum class LayerType : unsigned char { INPUT, HIDDEN, ACTIVATION, OUTPUT, UNKNOW
         return "hidden";
     case LayerType::ACTIVATION:
         return "activation";
+    case LayerType::NORMALIZATION:
+        return "normalization";
+    case LayerType::REGULARIZATION:
+        return "regularization";
+    case LayerType::RESIDUAL:
+        return "residual";
     case LayerType::OUTPUT:
         return "output";
     case LayerType::UNKNOWN:
@@ -41,6 +56,15 @@ enum class LayerType : unsigned char { INPUT, HIDDEN, ACTIVATION, OUTPUT, UNKNOW
     }
     if (name == "activation") {
         return LayerType::ACTIVATION;
+    }
+    if (name == "normalization") {
+        return LayerType::NORMALIZATION;
+    }
+    if (name == "regularization") {
+        return LayerType::REGULARIZATION;
+    }
+    if (name == "residual") {
+        return LayerType::RESIDUAL;
     }
     if (name == "output") {
         return LayerType::OUTPUT;
@@ -99,6 +123,10 @@ template <NumericTraitsLike NumericTraitsType> class BaseLayer {
 
     [[nodiscard]] virtual std::vector<ParameterView<NumericType>> parameters() { return {}; }
     [[nodiscard]] virtual std::vector<ConstParameterView<NumericType>> constParameters() const { return {}; }
+
+    /// Non-trainable persistent state buffers (e.g. BatchNorm1d running statistics).
+    [[nodiscard]] virtual std::vector<BufferView<NumericType>> buffers() { return {}; }
+    [[nodiscard]] virtual std::vector<ConstBufferView<NumericType>> constBuffers() const { return {}; }
 
     [[nodiscard]] bool isTrainable() const { return !constParameters().empty(); }
 
