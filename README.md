@@ -22,8 +22,9 @@ Mathematical derivations for batched backpropagation, activation vector-Jacobian
   - [Learning-Rate Schedulers & Gradient Clipping](#learning-rate-schedulers--gradient-clipping)
   - [Training: Epoch & Online Learning](#training-epoch--online-learning)
   - [Evaluation Metrics, Validation Splits & Early Stopping](#evaluation-metrics-validation-splits--early-stopping)
-  - [Data Handlers](#data-handlers)
+  - [Data Handlers & Feature Standardization](#data-handlers--feature-standardization)
 - [Checkpointing & Safetensors Interoperability](#checkpointing--safetensors-interoperability)
+- [Benchmarks](#benchmarks)
 - [Testing & Numerical Verification](#testing--numerical-verification)
 - [Roadmap](#roadmap)
 
@@ -48,8 +49,9 @@ nix develop
 # Format all C++ and Nix files
 nix fmt
 
-# Run the standalone synthetic regression and SIREN 2D field examples
+# Run the standalone synthetic regression, tabular, and SIREN 2D field examples
 ./result/bin/nnet-regression --synthetic
+./result/bin/nnet-tabular --synthetic
 ./result/bin/nnet-siren /tmp/siren_best.safetensors
 ```
 
@@ -72,7 +74,7 @@ ctest --test-dir build --output-on-failure
 
 ## Architecture & API
 
-All library symbols live in `namespace nnet` (with utilities in `nnet::utils` and low-level Safetensors I/O in `nnet::safetensors`). Complete end-to-end usage is shown in [tests/regression/regression-test.cpp](./tests/regression/regression-test.cpp), [tests/mnist/mnist-test.cpp](./tests/mnist/mnist-test.cpp), and [tests/siren/siren-test.cpp](./tests/siren/siren-test.cpp).
+All library symbols live in `namespace nnet` (with utilities in `nnet::utils` and low-level Safetensors I/O in `nnet::safetensors`). Complete end-to-end usage is shown in [tests/regression/regression-test.cpp](./tests/regression/regression-test.cpp), [tests/mnist/mnist-test.cpp](./tests/mnist/mnist-test.cpp), [tests/benchmarks/tabular-benchmark.cpp](./tests/benchmarks/tabular-benchmark.cpp), and [tests/siren/siren-test.cpp](./tests/siren/siren-test.cpp).
 
 ### Numeric Traits & C++20 Concepts
 
@@ -218,21 +220,22 @@ nnet::NetworkTrainer<Traits, nnet::MSELoss> trainer(net, opt);
 double batchLoss  = trainer.trainBatch(xBatch, yBatch);
 double sampleLoss = trainer.trainSample(xVec, yVec);
 
-// Full shuffled epoch with exact sample-weighted mean loss and optional progress callback
+// Full shuffled epoch with exact sample-weighted mean loss, optional callback, and dropLast
 std::mt19937 rng(42U);
-double epochLoss = trainer.trainEpoch(dataset, /*batchSize=*/32, rng);
+double epochLoss = trainer.trainEpoch(dataset, /*batchSize=*/32, rng, /*onBatch=*/{}, /*dropLast=*/true);
 ```
 
 ### Evaluation Metrics, Validation Splits & Early Stopping
 
 - **Metrics** ([source/nnet/evaluation/metrics.hpp](./source/nnet/evaluation/metrics.hpp)): Eigen-expression-friendly `accuracy`, `confusionMatrix` (rows = true class, cols = predicted class; works for both multiclass and binary), `r2Score`, `mae`, `rmse`, and `packDataset`.
 - **Train/Validation Split** ([source/nnet/data-handlers/dataset-split.hpp](./source/nnet/data-handlers/dataset-split.hpp)): Seeded deterministic `trainValidationSplit` and `trainValidationSplitIndices`.
-- **Early Stopping** ([source/nnet/evaluation/early-stopping.hpp](./source/nnet/evaluation/early-stopping.hpp)): `EarlyStopping<Traits>(patience, minDelta, checkpointPath)` captures best weights in memory, optionally writes the best Safetensors model or full training checkpoint to disk, and restores best weights via `restoreBestWeights(net)`.
+- **Early Stopping** ([source/nnet/evaluation/early-stopping.hpp](./source/nnet/evaluation/early-stopping.hpp)): `EarlyStopping<Traits>(patience, minDelta, checkpointPath)` captures best weights and non-trainable buffers in memory, optionally writes the best Safetensors model or full training checkpoint to disk, and restores best weights and buffers via `restoreBestWeights(net)`.
 
-### Data Handlers
+### Data Handlers & Feature Standardization
 
-- `RegressionDataHandler<Traits>(inputDim, targetDim)` ([source/nnet/data-handlers/data-handlers.hpp](./source/nnet/data-handlers/data-handlers.hpp)) — loads delimited training and optional testing splits with comment/blank skipping and column-count validation.
-- `MNISTDataHandler<Traits>` — endian-safe IDX3/IDX1 binary parser with bounds validation and `[0, 1]` pixel normalization enabled by default.
+- `RegressionDataHandler<Traits>(inputDim, targetDim)` ([source/nnet/data-handlers/data-handlers.hpp](./source/nnet/data-handlers/data-handlers.hpp)) — loads delimited training and optional testing splits with optional header skipping (`skipHeader`), comment/blank skipping, column-count validation, and strict finite-number parsing.
+- `MNISTDataHandler<Traits>` — endian-safe IDX3/IDX1 binary parser (works drop-in for MNIST and Fashion-MNIST) with bounds validation and `[0, 1]` pixel normalization enabled by default.
+- `StandardScaler<Traits>` ([source/nnet/data-handlers/standard-scaler.hpp](./source/nnet/data-handlers/standard-scaler.hpp)) — per-feature z-score standardization (`fit`, `transform`, `inverseTransform`, `fitInputs`/`transformInputs`/`fitTargets`/`transformTargets`, zero-variance safety, and JSON `toJson()`/`fromJson()` serialization for Safetensors metadata).
 
 ---
 
@@ -266,9 +269,40 @@ NNet replaces Boost.Serialization with a spec-compliant **Safetensors** implemen
 
 ---
 
+## Benchmarks
+
+End-to-end CPU (`double` precision, single-threaded Clang 21 Release) benchmarks exercising the full v2.0 + Phase 4 stack (`LayerNorm`, `BatchNorm1d`, `Dropout`, `ResidualBlock`, `SiLU`, SIREN `Sin`, `StandardScaler`, `AdamW`, `WarmupScheduler(CosineAnnealingLR)`, `clipGradNorm`, `EarlyStopping`, and Safetensors reload parity):
+
+| Dataset | Task | Architecture & Loss | Held-Out Result |
+|---|---|---|---|
+| **Fashion-MNIST** (60k train / 10k test) | 10-class vision | ResNet-MLP (`784→256` + `LayerNorm`/`BatchNorm1d`/`Dropout(0.2)`/`SiLU`/`ResidualBlock`, `LogSoftMax` + `LogCrossEntropyLoss`, 15 epochs) | **89.94%** test accuracy (8994/10000; val 90.43%) |
+| **Fashion-MNIST** (60k train / 10k test) | 10-class vision | Baseline 3-layer `ReLU` MLP (`784→300→100→10`, `LogSoftMax` + `LogCrossEntropyLoss`, 15 epochs) | **89.72%** test accuracy (8972/10000; val 90.20%) |
+| **UCI Breast Cancer Wisconsin** (569 × 30) | Binary classification | Tabular ResNet (`StandardScaler` + `Logistic` + `BinaryCrossEntropyLoss`, `EarlyStopping`) | **98.25%** val accuracy (112/114), **F1 = 0.9737** (0.29 s) |
+| **UCI NASA Airfoil Self-Noise** (1,503 × 5) | Physical regression | Tabular ResNet (`StandardScaler` inputs+targets + `MSELoss`, inverse-transformed to dB) | **$R^2 = 0.9434$**, **RMSE = 1.59 dB**, **MAE = 1.13 dB** (4.09 s) |
+| **2D High-Frequency Field** (`nnet-siren`) | Implicit representation | 3-layer SIREN (`SinActivation(12)` + `SirenInitializer`, `MSELoss`, `EarlyStopping`) | **$R^2 = 0.9962$**, **RMSE = 0.0357** (<1 s) |
+
+Reproduce with the installed benchmark binaries (`nix build`):
+
+```bash
+# Fashion-MNIST (IDX3/IDX1 directory)
+./result/bin/nnet-mnist /path/to/fashion-mnist --arch resnet --epochs 15
+
+# Tabular CSV regression (e.g. UCI NASA Airfoil Self-Noise)
+./result/bin/nnet-tabular --task regression --csv airfoil_self_noise.csv --inputs 5 --targets 1 --header --epochs 150
+
+# Tabular CSV binary classification (e.g. UCI Breast Cancer Wisconsin)
+./result/bin/nnet-tabular --task binary --csv breast_cancer.csv --inputs 30 --targets 1 --header --epochs 100 --dropout 0.2
+
+# Self-contained synthetic benchmarks (no external files required)
+./result/bin/nnet-tabular --synthetic
+./result/bin/nnet-siren /tmp/siren_best.safetensors
+```
+
+---
+
 ## Testing & Numerical Verification
 
-The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 58 tests via `ctest` and `nix flake check`:
+The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 61 tests via `ctest` and `nix flake check`:
 
 - [test_activations.cpp](./tests/gtest/test_activations.cpp) — central finite-difference VJP checks for all 13 activations (including `SiLU` and `Sin`/SIREN), `PReLU` $\partial L / \partial \alpha$ gradient check, and extreme-value overflow stability.
 - [test_losses.cpp](./tests/gtest/test_losses.cpp) — finite-difference gradient checks and boundary-clamping safety for all 4 loss functions.
@@ -277,9 +311,9 @@ The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 58 tests via `ctes
 - [test_optimizers.cpp](./tests/gtest/test_optimizers.cpp) — exact 2-step analytical checks for all 7 optimizers, AdamW bias exclusion, and Nesterov RAII exception rollback.
 - [test_schedulers_and_clipping.cpp](./tests/gtest/test_schedulers_and_clipping.cpp) — exact LR trajectories for `StepLR`, `ExponentialLR`, `CosineAnnealingLR`, `WarmupScheduler` composition, and `ReduceLROnPlateau` (plus metadata resume parity), overflow-safe `clipGradNorm`, `clipGradValue`, and `NetworkTrainer` post-backward hook exception safety.
 - [test_evaluation_and_early_stopping.cpp](./tests/gtest/test_evaluation_and_early_stopping.cpp) — multiclass & binary `accuracy` / `confusionMatrix`, `r2Score` / `mae` / `rmse`, deterministic `trainValidationSplit`, `EarlyStopping` trigger/restore/best-checkpoint behavior, and end-to-end SIREN 2D field convergence.
-- [test_training_and_convergence.cpp](./tests/gtest/test_training_and_convergence.cpp) — deterministic linear regression, XOR, 3-class `ReLU` + `LogSoftMax`, trainable `PReLU` slope recovery, exact epoch averaging, online `trainSample`, and `ProgressBar` safety.
+- [test_training_and_convergence.cpp](./tests/gtest/test_training_and_convergence.cpp) — deterministic linear regression, XOR, 3-class `ReLU` + `LogSoftMax`, trainable `PReLU` slope recovery, exact epoch averaging (including `dropLast`), online `trainSample`, and `ProgressBar` safety.
 - [test_safetensors.cpp](./tests/gtest/test_safetensors.cpp) — raw Safetensors wire-format byte check, `F32`/`F64` round-trips (including `SiLU` and `Sin` $\omega_0$), bitwise-identical mid-training resume for AdamW, Nesterov, and LR schedulers, strong exception safety, and corrupt-file rejection.
-- [test_data_handlers.cpp](./tests/gtest/test_data_handlers.cpp) — CSV regression and synthetic MNIST IDX3/IDX1 binary parsing tests.
+- [test_data_handlers.cpp](./tests/gtest/test_data_handlers.cpp) — CSV regression (including header skipping and NaN rejection), `StandardScaler` fit/transform/inverse/JSON tests, end-to-end binary classification with `BinaryCrossEntropyLoss`, and synthetic MNIST IDX3/IDX1 binary parsing tests.
 
 ---
 

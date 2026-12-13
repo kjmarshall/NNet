@@ -3,6 +3,7 @@ if(NNET_BUILD_TESTS)
 endif()
 
 if(NNET_BUILD_EXAMPLES)
+    add_subdirectory(benchmarks)
     add_subdirectory(regression)
     add_subdirectory(mnist)
     add_subdirectory(siren)

@@ -10,6 +10,7 @@
 
 #include <cmath>
 #include <gtest/gtest.h>
+#include <limits>
 #include <random>
 #include <sstream>
 #include <stdexcept>
@@ -190,6 +191,44 @@ TEST(Training, ExactSampleWeightedEpochLossAndOnlineSingleSample) {
 
     EXPECT_EQ(batchesSeen, 3U);
     EXPECT_NEAR(epochLoss, manualSum / 10.0, 1e-7);
+
+    // dropLast = true drops trailing partial batch (< batchSize) and rejects dataset.size() < batchSize.
+    std::size_t droppedBatches = 0;
+    (void)trainer.trainEpoch(
+        dataset, 4, rng,
+        [&](std::size_t /*idx*/, std::size_t numBatches, double /*loss*/) {
+            EXPECT_EQ(numBatches, 2U);
+            ++droppedBatches;
+        },
+        /*dropLast=*/true);
+    EXPECT_EQ(droppedBatches, 2U);
+    EXPECT_THROW((void)trainer.trainEpoch(dataset, 11, rng, {}, /*dropLast=*/true), std::invalid_argument);
+
+    // Huge batchSize must not overflow batch-count arithmetic when dropLast = false.
+    std::size_t singleHugeBatch = 0;
+    (void)trainer.trainEpoch(dataset, std::numeric_limits<std::size_t>::max(), rng,
+                             [&](std::size_t /*idx*/, std::size_t numBatches, double /*loss*/) {
+                                 EXPECT_EQ(numBatches, 1U);
+                                 ++singleHugeBatch;
+                             });
+    EXPECT_EQ(singleHugeBatch, 1U);
+
+    // Malformed sample dimensions must be rejected deterministically BEFORE mutating weights, even with dropLast=true.
+    auto badDataset = dataset;
+    badDataset.back().first = VectorXd::Ones(2);
+    std::vector<MatrixXd> weightSnapshot;
+    for (auto const& param : net.namedConstParameters()) {
+        weightSnapshot.push_back(param.value);
+    }
+    for (unsigned seed = 0; seed < 5; ++seed) {
+        std::mt19937 badRng(seed);
+        EXPECT_THROW((void)trainer.trainEpoch(badDataset, 4, badRng, {}, /*dropLast=*/true), std::invalid_argument);
+    }
+    const auto afterParams = net.namedConstParameters();
+    ASSERT_EQ(afterParams.size(), weightSnapshot.size());
+    for (std::size_t i = 0; i < weightSnapshot.size(); ++i) {
+        EXPECT_EQ(afterParams[i].value, weightSnapshot[i]);
+    }
 
     // Invalid epoch inputs throw instead of infinite-looping.
     EXPECT_THROW((void)trainer.trainEpoch(dataset, 0, rng), std::invalid_argument);

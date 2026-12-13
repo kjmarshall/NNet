@@ -6,6 +6,7 @@
 #include "utils/utility-functions.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -38,32 +39,50 @@ class RegressionDataHandler final
 
     void loadData(std::string const& trainingDataPath, std::string const& testingDataPath = "",
                   char delimiter = ' ') override {
+        loadData(trainingDataPath, testingDataPath, delimiter, /*skipHeader=*/false);
+    }
+
+    void loadData(std::string const& trainingDataPath, std::string const& testingDataPath, char delimiter,
+                  bool skipHeader) {
         VectorDataPairType parsedTrain;
-        loadDataFile(trainingDataPath, delimiter, parsedTrain);
+        loadDataFile(trainingDataPath, delimiter, skipHeader, parsedTrain);
 
         VectorDataPairType parsedTest;
         if (!testingDataPath.empty()) {
-            loadDataFile(testingDataPath, delimiter, parsedTest);
+            loadDataFile(testingDataPath, delimiter, skipHeader, parsedTest);
         }
 
         this->trainingData().swap(parsedTrain);
-        if (!testingDataPath.empty()) {
-            this->testingData().swap(parsedTest);
-        }
+        this->testingData().swap(parsedTest);
     }
 
   private:
     [[nodiscard]] static NumericType parseStrictNumber(std::string const& token, std::size_t lineNumber,
                                                        std::string const& dataFilePath) {
+        if (token.empty()) {
+            throw std::runtime_error("Missing numeric token at line " + std::to_string(lineNumber) + " in " +
+                                     dataFilePath);
+        }
         std::size_t consumed = 0;
-        const double value = std::stod(token, &consumed);
-        if (consumed != token.size()) {
+        double value = 0.0;
+        try {
+            value = std::stod(token, &consumed);
+        } catch (std::invalid_argument const&) {
+            throw std::runtime_error("Invalid numeric token '" + token + "' at line " + std::to_string(lineNumber) +
+                                     " in " + dataFilePath);
+        } catch (std::out_of_range const&) {
+            throw std::runtime_error("Out-of-range numeric token '" + token + "' at line " +
+                                     std::to_string(lineNumber) + " in " + dataFilePath);
+        }
+        const auto casted = static_cast<NumericType>(value);
+        if (consumed != token.size() || !std::isfinite(value) || !std::isfinite(casted)) {
             throw std::runtime_error("Invalid numeric token '" + token + "' at line " + std::to_string(lineNumber) +
                                      " in " + dataFilePath);
         }
-        return static_cast<NumericType>(value);
+        return casted;
     }
-    void loadDataFile(std::string const& dataFilePath, char delimiter, VectorDataPairType& dataVec) const {
+    void loadDataFile(std::string const& dataFilePath, char delimiter, bool skipHeader,
+                      VectorDataPairType& dataVec) const {
         std::ifstream ifs(dataFilePath);
         if (!ifs.is_open()) {
             throw std::runtime_error("Unable to open regression data file: " + dataFilePath);
@@ -71,6 +90,7 @@ class RegressionDataHandler final
 
         std::string line;
         std::size_t lineNumber = 0;
+        bool headerSkipped = !skipHeader;
         const std::size_t expectedCols = mInputDim + mTargetDim;
         while (std::getline(ifs, line)) {
             ++lineNumber;
@@ -78,11 +98,16 @@ class RegressionDataHandler final
             if (trimmed.empty() || trimmed.front() == '#') {
                 continue;
             }
+            if (!headerSkipped) {
+                headerSkipped = true;
+                continue;
+            }
 
             std::vector<std::string> tokens;
+            const bool collapseEmpty = (delimiter == ' ');
             for (auto const& raw : utils::split(trimmed, delimiter)) {
                 const std::string tok = utils::trim(raw);
-                if (!tok.empty()) {
+                if (!collapseEmpty || !tok.empty()) {
                     tokens.push_back(tok);
                 }
             }

@@ -90,9 +90,11 @@ class NetworkTrainer {
 
     /// Trains one shuffled epoch over (input, target) pairs, packing each minibatch into
     /// contiguous Eigen matrices and returning the exact sample-weighted mean epoch loss.
+    /// When dropLast is true, drops any trailing partial batch (< batchSize) so layers like
+    /// BatchNorm1d never receive a singleton batch.
     template <RandomEngineLike Engine>
     NumericType trainEpoch(std::span<SamplePair const> dataset, std::size_t batchSize, Engine& rng,
-                           BatchCallback const& onBatch = {}) {
+                           BatchCallback const& onBatch = {}, bool dropLast = false) {
         if (dataset.empty()) {
             throw std::invalid_argument("NetworkTrainer::trainEpoch requires a non-empty dataset");
         }
@@ -101,31 +103,38 @@ class NetworkTrainer {
         }
 
         const std::size_t numSamples = dataset.size();
-        const std::size_t numBatches = (numSamples + batchSize - 1) / batchSize;
-
-        std::vector<std::size_t> indices(numSamples);
-        std::iota(indices.begin(), indices.end(), std::size_t{0});
-        std::shuffle(indices.begin(), indices.end(), rng);
-
+        if (dropLast && numSamples < batchSize) {
+            throw std::invalid_argument(
+                "NetworkTrainer::trainEpoch with dropLast requires dataset.size() >= batchSize");
+        }
         const Eigen::Index inputDim = dataset.front().first.size();
         const Eigen::Index targetDim = dataset.front().second.size();
         if (inputDim == 0 || targetDim == 0) {
             throw std::invalid_argument("NetworkTrainer::trainEpoch requires non-empty sample vectors");
         }
+        for (auto const& [x, y] : dataset) {
+            if (x.size() != inputDim || y.size() != targetDim) {
+                throw std::invalid_argument("Inconsistent sample dimensions in dataset");
+            }
+        }
+
+        const std::size_t numBatches =
+            dropLast ? (numSamples / batchSize) : (std::size_t{1} + ((numSamples - 1) / batchSize));
+        const std::size_t processedSamples = dropLast ? (numBatches * batchSize) : numSamples;
+
+        std::vector<std::size_t> indices(numSamples);
+        std::iota(indices.begin(), indices.end(), std::size_t{0});
+        std::shuffle(indices.begin(), indices.end(), rng);
 
         NumericType totalWeightedLoss{0};
         for (std::size_t batchIdx = 0; batchIdx < numBatches; ++batchIdx) {
             const std::size_t start = batchIdx * batchSize;
-            const std::size_t end = std::min(start + batchSize, numSamples);
-            const auto currentBatchSize = static_cast<Eigen::Index>(end - start);
+            const auto currentBatchSize = static_cast<Eigen::Index>(std::min(batchSize, numSamples - start));
 
             MatrixXType batchInputs(inputDim, currentBatchSize);
             MatrixXType batchTargets(targetDim, currentBatchSize);
             for (Eigen::Index col = 0; col < currentBatchSize; ++col) {
                 auto const& [x, y] = dataset[indices[start + static_cast<std::size_t>(col)]];
-                if (x.size() != inputDim || y.size() != targetDim) {
-                    throw std::invalid_argument("Inconsistent sample dimensions in dataset");
-                }
                 batchInputs.col(col) = x;
                 batchTargets.col(col) = y;
             }
@@ -137,7 +146,7 @@ class NetworkTrainer {
             }
         }
 
-        return totalWeightedLoss / static_cast<NumericType>(numSamples);
+        return totalWeightedLoss / static_cast<NumericType>(processedSamples);
     }
 
   private:
