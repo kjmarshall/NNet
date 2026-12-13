@@ -1,215 +1,218 @@
-#ifndef DATA_HANDLERS_HPP
-#define DATA_HANDLERS_HPP
+#pragma once
 
-// System includes --------------------
-#include <iostream>
-#include <fstream>
-
-// Own includes --------------------
 #include "data-handlers/base-data-handler.hpp"
+#include "utils/concepts.hpp"
+#include "utils/numeric-traits.hpp"
 #include "utils/utility-functions.hpp"
 
-namespace NNet { // begin NNet
+#include <cstddef>
+#include <cstdint>
+#include <fstream>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 
-	/**
-	 *RegressionDataHandler.
-	 */
-	template< typename InputDataType,
-			  typename TargetDataType >
-	class RegressionDataHandler
-		: public BaseDataHandler< InputDataType, TargetDataType > {
-	public: 	// public typedefs
+namespace nnet {
 
-	private: 	// private typedefs
+/**
+ * Loads delimited tabular regression files into (inputVector, targetVector) pairs.
+ * Supports arbitrary input and target dimensions and optional test split loading.
+ */
+template <NumericTraitsLike NumericTraitsType = DoubleTraits>
+class RegressionDataHandler final
+    : public BaseDataHandler<typename NumericTraitsType::VectorXType, typename NumericTraitsType::VectorXType> {
+  public:
+    using NumericType = typename NumericTraitsType::NumericType;
+    using VectorXType = typename NumericTraitsType::VectorXType;
+    using Base = BaseDataHandler<VectorXType, VectorXType>;
+    using VectorDataPairType = typename Base::VectorDataPairType;
 
-	public: 	//public member functions
-		RegressionDataHandler( ) = default;
-		RegressionDataHandler( const RegressionDataHandler &c ) = default;
-		RegressionDataHandler( RegressionDataHandler&& other ) = default;
-		RegressionDataHandler& operator=( RegressionDataHandler& rhs ) = default;
-		RegressionDataHandler& operator=( RegressionDataHandler&& rhs ) = default;
-		~RegressionDataHandler( ) = default;
+    explicit RegressionDataHandler(std::size_t inputDim = 1, std::size_t targetDim = 1)
+        : mInputDim(inputDim), mTargetDim(targetDim) {
+        if (mInputDim == 0 || mTargetDim == 0) {
+            throw std::invalid_argument("RegressionDataHandler requires positive inputDim and targetDim");
+        }
+    }
 
-		// interface functions
-		void loadData( std::string const& trainingDataPath, std::string const& /* testingDataPath */, char delimiter ) override {
-			loadDataFile( trainingDataPath, delimiter, this->getTrainingData( ) );
-		}
+    void loadData(std::string const& trainingDataPath, std::string const& testingDataPath = "",
+                  char delimiter = ' ') override {
+        this->trainingData().clear();
+        loadDataFile(trainingDataPath, delimiter, this->trainingData());
+        if (!testingDataPath.empty()) {
+            this->testingData().clear();
+            loadDataFile(testingDataPath, delimiter, this->testingData());
+        }
+    }
 
-	private: 	//private member functions
-		template< typename DataVectorType >
-		void loadDataFile( std::string const& dataFilePath, char delimiter, DataVectorType& dataVec ) {
-			std::ifstream IFS( dataFilePath.c_str( ) );
-			std::string line;
-			if ( IFS.is_open( ) ) {
-				while( getline( IFS, line ) ) {
-					auto splits = Utils::split( line, delimiter );
-					InputDataType input(1);
-					input << std::stod( splits[0] );
-					TargetDataType target(1);
-					target << std::stod( splits[1] );
-					dataVec.emplace_back( std::make_pair( input, target) );
-				}
-			}
-			else {
-				throw std::runtime_error( "Unable to open input file..." );
-			}
-			IFS.close( );
-		}
+  private:
+    void loadDataFile(std::string const& dataFilePath, char delimiter, VectorDataPairType& dataVec) const {
+        std::ifstream ifs(dataFilePath);
+        if (!ifs.is_open()) {
+            throw std::runtime_error("Unable to open regression data file: " + dataFilePath);
+        }
 
-	public: 	//public data members
+        std::string line;
+        std::size_t lineNumber = 0;
+        const std::size_t expectedCols = mInputDim + mTargetDim;
+        while (std::getline(ifs, line)) {
+            ++lineNumber;
+            const std::string trimmed = utils::trim(line);
+            if (trimmed.empty() || trimmed.front() == '#') {
+                continue;
+            }
 
-	private: 	//private data members
+            std::vector<std::string> tokens;
+            for (auto const& raw : utils::split(trimmed, delimiter)) {
+                const std::string tok = utils::trim(raw);
+                if (!tok.empty()) {
+                    tokens.push_back(tok);
+                }
+            }
+            if (tokens.size() != expectedCols) {
+                throw std::runtime_error("Malformed row at line " + std::to_string(lineNumber) + " in " + dataFilePath +
+                                         ": expected " + std::to_string(expectedCols) + " columns, got " +
+                                         std::to_string(tokens.size()));
+            }
 
-	}; // end of class RegressionDataHandler
+            VectorXType input(static_cast<Eigen::Index>(mInputDim));
+            for (std::size_t i = 0; i < mInputDim; ++i) {
+                input(static_cast<Eigen::Index>(i)) = static_cast<NumericType>(std::stod(tokens[i]));
+            }
+            VectorXType target(static_cast<Eigen::Index>(mTargetDim));
+            for (std::size_t i = 0; i < mTargetDim; ++i) {
+                target(static_cast<Eigen::Index>(i)) = static_cast<NumericType>(std::stod(tokens[mInputDim + i]));
+            }
+            dataVec.emplace_back(std::move(input), std::move(target));
+        }
+    }
 
-	/**
-	 *MINSTDataHandler.
-	 */
-	template< typename InputDataType,
-			  typename TargetDataType >
-	class MINSTDataHandler
-		: public BaseDataHandler< InputDataType, TargetDataType > {
-	public: 	// public typedefs
-		using BaseDataHandlerType = BaseDataHandler< InputDataType, TargetDataType >;
-		using VectorInputDataType = typename BaseDataHandlerType::VectorInputDataType;
-		using VectorTargetDataType = typename BaseDataHandlerType::VectorTargetDataType;
+    std::size_t mInputDim;
+    std::size_t mTargetDim;
+};
 
-	private: 	// private typedefs
+/**
+ * Loads MNIST IDX3 image files and IDX1 label files with endian-safe binary parsing,
+ * bounds validation, and default [0, 1] pixel normalization.
+ */
+template <NumericTraitsLike NumericTraitsType = DoubleTraits>
+class MNISTDataHandler final
+    : public BaseDataHandler<typename NumericTraitsType::VectorXType, typename NumericTraitsType::VectorXType> {
+  public:
+    using NumericType = typename NumericTraitsType::NumericType;
+    using VectorXType = typename NumericTraitsType::VectorXType;
+    using Base = BaseDataHandler<VectorXType, VectorXType>;
+    using VectorInputDataType = typename Base::VectorInputDataType;
+    using VectorTargetDataType = typename Base::VectorTargetDataType;
 
-	public: 	//public member functions
-		MINSTDataHandler( ) = delete;
-		explicit MINSTDataHandler( std::string const& trainingImagesPath,
-								   std::string const& trainingLabelsPath,
-								   std::string const& testImagesPath,
-								   std::string const& testLabelsPath ) {
-			VectorInputDataType trainingImageData, testImageData;
-			VectorTargetDataType trainingLabelData, testLabelData;
-			int numImages, imageSize, numLabels;
+    MNISTDataHandler() = delete;
+    explicit MNISTDataHandler(std::string const& trainingImagesPath, std::string const& trainingLabelsPath,
+                              std::string const& testImagesPath, std::string const& testLabelsPath,
+                              bool normalizePixels = true) {
+        auto trainingImages = readMNISTImages(trainingImagesPath, normalizePixels);
+        auto trainingLabels = readMNISTLabels(trainingLabelsPath);
+        if (trainingImages.size() != trainingLabels.size()) {
+            throw std::runtime_error("MNIST training image count does not match label count");
+        }
 
-			trainingImageData = readMINSTImages( trainingImagesPath, numImages, imageSize );
-			std::cout << "Finished reading " << numImages << " training images with image size = " << imageSize << std::endl;
+        auto testImages = readMNISTImages(testImagesPath, normalizePixels);
+        auto testLabels = readMNISTLabels(testLabelsPath);
+        if (testImages.size() != testLabels.size()) {
+            throw std::runtime_error("MNIST test image count does not match label count");
+        }
 
-			testImageData = readMINSTImages( testImagesPath, numImages, imageSize );
-			std::cout << "Finished reading " << numImages << " testing images with image size = " << imageSize << std::endl;
+        auto& trainOut = this->trainingData();
+        trainOut.reserve(trainingImages.size());
+        for (std::size_t i = 0; i < trainingImages.size(); ++i) {
+            trainOut.emplace_back(std::move(trainingImages[i]), std::move(trainingLabels[i]));
+        }
 
-			trainingLabelData = readMINSTLabels( trainingLabelsPath, numLabels );
-			std::cout << "Finished reading " << numLabels << " training labels" << std::endl;
+        auto& testOut = this->testingData();
+        testOut.reserve(testImages.size());
+        for (std::size_t i = 0; i < testImages.size(); ++i) {
+            testOut.emplace_back(std::move(testImages[i]), std::move(testLabels[i]));
+        }
+    }
 
-			testLabelData = readMINSTLabels( testLabelsPath, numLabels );
-			std::cout << "Finished reading " << numLabels << " testing labels" << std::endl;
+    [[nodiscard]] static VectorInputDataType readMNISTImages(std::string const& fullPath, bool normalizePixels = true) {
+        std::ifstream file(fullPath, std::ios::binary);
+        if (!file.is_open()) {
+            throw std::runtime_error("Cannot open MNIST image file: " + fullPath);
+        }
 
-			std::cout << "Finished reading minst data... packing into data containers..." << std::endl;
-			auto& trainingData = this -> getTrainingData( );
-			for ( std::size_t i = 0; i < trainingImageData.size( ); ++i ) {
-				auto& image = trainingImageData[i];
-				auto& label = trainingLabelData[i];
-				// std::cout << "Label: " << i << std::endl;
-				// std::cout << label << std::endl;
-				// Eigen::Map< Eigen::MatrixXd > imageSquare( image.data( ), 28, 28 );
-				// std::cout << "Image:" << std::endl;
-				// std::cout << imageSquare << std::endl;
-				trainingData.emplace_back( std::make_pair( image, label ) );
-			}
-			auto& testingData = this -> getTestingData( );
-			for ( std::size_t i = 0; i < testImageData.size( ); ++i ) {
-				auto& image = testImageData[i];
-				auto& label = testLabelData[i];
-				testingData.emplace_back( std::make_pair( image, label ) );
-			}
-		}
-		MINSTDataHandler( MINSTDataHandler const& other ) = default;
-		MINSTDataHandler( MINSTDataHandler&& other ) = default;
-		MINSTDataHandler& operator=( MINSTDataHandler const& rhs ) = default;
-		MINSTDataHandler& operator=( MINSTDataHandler&& rhs ) = default;
-		~MINSTDataHandler( ) = default;
+        const std::uint32_t magic = readBigEndianU32(file, fullPath);
+        if (magic != 2051U) {
+            throw std::runtime_error("Invalid MNIST image file magic number in: " + fullPath);
+        }
+        const std::uint32_t numImages = readBigEndianU32(file, fullPath);
+        const std::uint32_t numRows = readBigEndianU32(file, fullPath);
+        const std::uint32_t numCols = readBigEndianU32(file, fullPath);
+        const std::size_t imageSize = static_cast<std::size_t>(numRows) * static_cast<std::size_t>(numCols);
+        if (imageSize == 0) {
+            throw std::runtime_error("Invalid zero-size MNIST images in: " + fullPath);
+        }
 
-	private: 	//private member functions
-		VectorInputDataType readMINSTImages( std::string full_path,
-											 int& number_of_images,
-											 int& image_size ) {
-			auto reverseInt = []( int i ) {
-				unsigned char c1, c2, c3, c4;
-				c1 = i & 255, c2 = (i >> 8) & 255, c3 = (i >> 16) & 255, c4 = (i >> 24) & 255;
-				return ((int)c1 << 24) + ((int)c2 << 16) + ((int)c3 << 8) + c4;
-			};
+        const NumericType scale = normalizePixels ? (NumericType{1} / NumericType{255}) : NumericType{1};
+        std::vector<std::uint8_t> buffer(imageSize);
+        VectorInputDataType dataset;
+        dataset.reserve(numImages);
 
-			std::ifstream file( full_path, std::ios::binary );
+        for (std::uint32_t i = 0; i < numImages; ++i) {
+            file.read(reinterpret_cast<char*>(buffer.data()), static_cast<std::streamsize>(imageSize));
+            if (!file || static_cast<std::size_t>(file.gcount()) != imageSize) {
+                throw std::runtime_error("Truncated MNIST image payload in: " + fullPath);
+            }
+            VectorXType imageData(static_cast<Eigen::Index>(imageSize));
+            for (std::size_t j = 0; j < imageSize; ++j) {
+                imageData(static_cast<Eigen::Index>(j)) = static_cast<NumericType>(buffer[j]) * scale;
+            }
+            dataset.emplace_back(std::move(imageData));
+        }
+        return dataset;
+    }
 
-			if( file.is_open( ) ) {
-				int magic_number = 0, n_rows = 0, n_cols = 0;
+    [[nodiscard]] static VectorTargetDataType readMNISTLabels(std::string const& fullPath,
+                                                              std::size_t numClasses = 10) {
+        std::ifstream file(fullPath, std::ios::binary);
+        if (!file.is_open()) {
+            throw std::runtime_error("Cannot open MNIST label file: " + fullPath);
+        }
 
-				file.read((char *)&magic_number, sizeof(magic_number));
-				magic_number = reverseInt(magic_number);
+        const std::uint32_t magic = readBigEndianU32(file, fullPath);
+        if (magic != 2049U) {
+            throw std::runtime_error("Invalid MNIST label file magic number in: " + fullPath);
+        }
+        const std::uint32_t numLabels = readBigEndianU32(file, fullPath);
 
-				if(magic_number != 2051) throw std::runtime_error( "Invalid MNIST image file!" );
+        VectorTargetDataType dataset;
+        dataset.reserve(numLabels);
+        for (std::uint32_t i = 0; i < numLabels; ++i) {
+            std::uint8_t labelByte = 0;
+            file.read(reinterpret_cast<char*>(&labelByte), 1);
+            if (!file || file.gcount() != 1) {
+                throw std::runtime_error("Truncated MNIST label payload in: " + fullPath);
+            }
+            if (static_cast<std::size_t>(labelByte) >= numClasses) {
+                throw std::runtime_error("MNIST label out of range (" + std::to_string(labelByte) +
+                                         ") in: " + fullPath);
+            }
+            VectorXType oneHot = VectorXType::Zero(static_cast<Eigen::Index>(numClasses));
+            oneHot(static_cast<Eigen::Index>(labelByte)) = NumericType{1};
+            dataset.emplace_back(std::move(oneHot));
+        }
+        return dataset;
+    }
 
-				file.read((char *)&number_of_images, sizeof(number_of_images)), number_of_images = reverseInt(number_of_images);
-				file.read((char *)&n_rows, sizeof(n_rows)), n_rows = reverseInt(n_rows);
-				file.read((char *)&n_cols, sizeof(n_cols)), n_cols = reverseInt(n_cols);
+  private:
+    [[nodiscard]] static std::uint32_t readBigEndianU32(std::ifstream& file, std::string const& path) {
+        std::uint8_t bytes[4]{};
+        file.read(reinterpret_cast<char*>(bytes), 4);
+        if (!file || file.gcount() != 4) {
+            throw std::runtime_error("Unexpected EOF while reading header of: " + path);
+        }
+        return (static_cast<std::uint32_t>(bytes[0]) << 24U) | (static_cast<std::uint32_t>(bytes[1]) << 16U) |
+               (static_cast<std::uint32_t>(bytes[2]) << 8U) | static_cast<std::uint32_t>(bytes[3]);
+    }
+};
 
-				image_size = n_rows * n_cols;
-
-				VectorInputDataType dataSet;
-				dataSet.reserve( number_of_images );
-				for ( int i = 0; i < number_of_images; i++ ) {
-					InputDataType imageData( image_size );
-					unsigned char buffer[image_size];
-					file.read( (char*)&buffer[0], image_size );
-					for ( int j = 0; j < image_size; ++j ) {
-						imageData[j] = static_cast<double>(buffer[j]);
-					}
-					dataSet.emplace_back( imageData );
-				}
-				return dataSet;
-			}
-			else {
-				throw std::runtime_error("Cannot open file `" + full_path + "`!");
-			}
-		}
-
-		VectorTargetDataType readMINSTLabels( std::string full_path,
-											  int& number_of_labels ) {
-			auto reverseInt = [](int i) {
-				unsigned char c1, c2, c3, c4;
-				c1 = i & 255, c2 = (i >> 8) & 255, c3 = (i >> 16) & 255, c4 = (i >> 24) & 255;
-				return ((int)c1 << 24) + ((int)c2 << 16) + ((int)c3 << 8) + c4;
-			};
-
-			std::ifstream file(full_path, std::ios::binary);
-
-			if(file.is_open()) {
-				int magic_number = 0;
-				file.read((char *)&magic_number, sizeof(magic_number));
-				magic_number = reverseInt(magic_number);
-
-				if(magic_number != 2049) throw std::runtime_error("Invalid MNIST label file!");
-
-				file.read((char *)&number_of_labels, sizeof(number_of_labels)), number_of_labels = reverseInt(number_of_labels);
-
-				VectorTargetDataType dataSet;
-				dataSet.reserve( number_of_labels );
-				for(int i = 0; i < number_of_labels; i++) {
-					TargetDataType labelData( 10 );
-					labelData.setZero( );
-					unsigned char buffer[1];
-					file.read( (char*)&buffer[0], 1 );
-					std::size_t idx = static_cast< std::size_t >( buffer[0] );
-					labelData[idx] = 1.0;
-					dataSet.emplace_back( labelData );
-				}
-				return dataSet;
-			}
-			else {
-				throw std::runtime_error( "Unable to open file `" + full_path + "`!" );
-			}
-		}
-	public: 	//public data members
-
-	private: 	//private data members
-
-	}; // end of class MINSTDataHandler
-
-
-} // end NNet
-
-#endif // DATA_HANDLERS_HPP
+} // namespace nnet

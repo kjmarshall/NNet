@@ -1,97 +1,68 @@
-// System includes --------------------
-#include <iostream>
-#include <map>
-#include <string>
-
-// Own includes --------------------
+#include "data-handlers/data-handlers.hpp"
+#include "initializers/weight-initializer.hpp"
 #include "layers/activation-layer.hpp"
 #include "layers/fully-connected-layer.hpp"
-#include "networks/neural-network.hpp"
-#include "initializers/weight-initializer.hpp"
+#include "loss/loss-function.hpp"
 #include "networks/network-trainer.hpp"
+#include "networks/neural-network.hpp"
 #include "optimizers/optimizers.hpp"
-#include "data-handlers/data-handlers.hpp"
+#include "serialization/checkpoint.hpp"
+#include "utils/numeric-traits.hpp"
 
-using namespace NNet;
+#include <cmath>
+#include <fstream>
+#include <iostream>
+#include <random>
+#include <string>
+#include <string_view>
 
-int main( int /* argc */, char ** /* argv */ ) {
+int main(int argc, char** argv) {
+    using Traits = nnet::DoubleTraits;
+    using VectorXd = Traits::VectorXType;
 
-	// declare numeric traits type
-	using NumericTraitsType = NumericTraits< double >;
+    nnet::RegressionDataHandler<Traits> dataHandler(1, 1);
+    if (argc >= 2 && std::string_view(argv[1]) != "--synthetic") {
+        dataHandler.loadData(argv[1], "", ' ');
+    } else {
+        // Fallback synthetic sin(x) regression dataset so the example runs standalone.
+        constexpr int numSamples = 200;
+        for (int i = 0; i < numSamples; ++i) {
+            const double xVal = -3.141592653589793 + 6.283185307179586 * static_cast<double>(i) / (numSamples - 1);
+            VectorXd x(1);
+            x << xVal;
+            VectorXd y(1);
+            y << std::sin(xVal);
+            dataHandler.trainingData().emplace_back(x, y);
+        }
+    }
 
-	// import data
-	using DataHandlerType = RegressionDataHandler< NumericTraitsType::VectorXType, NumericTraitsType::VectorXType >;
-	DataHandlerType dataHandler;
-	std::string trainingDataFilePath = "../tests/data/regression/regression_bessel/bessel_1_noisy.data";
-	std::string predictionFilePath = "../tests/data/regression/regression_bessel/bessel_1_noisy.prediction";
-	char delim = ' ';
-	dataHandler.loadData( trainingDataFilePath, "", delim );
-	// dataHandler.printData( );
+    nnet::NeuralNetwork<Traits> net;
+    net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(1, 30, nnet::LayerType::INPUT);
+    net.emplaceLayer<nnet::ActivationLayer<Traits, nnet::TanHActivation>>(30);
+    net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(30, 20, nnet::LayerType::HIDDEN);
+    net.emplaceLayer<nnet::ActivationLayer<Traits, nnet::TanHActivation>>(20);
+    net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(20, 1, nnet::LayerType::OUTPUT);
 
-	// declare layer types
-	using FullyConnectedLayerType = FullyConnectedLayer< NumericTraitsType >;
+    nnet::GlorotInitializer<Traits> initializer(42ULL);
+    net.initialize(initializer);
+    net.printNetworkInfo();
 
-	// define activation fuction and layer types
-	// using ActFunType = LogisticActivation< NumericTraitsType >;
-	// using ActFunType = TanHActivation< NumericTraitsType >;
-	// using ActFunType = ArcTanActivation< NumericTraitsType >;
-	using ActLayerType = ActivationLayer< NumericTraitsType, ArcTanActivation >;
+    nnet::AdamOptimizer<Traits> optimizer(0.01);
+    nnet::NetworkTrainer<Traits, nnet::MSELoss> trainer(net, optimizer);
 
-	// define network intitializer type
-	using InitializerType = GlorotInitializer< NumericTraitsType >;
+    std::mt19937 rng(42U);
+    constexpr std::size_t numEpochs = 100;
+    constexpr std::size_t batchSize = 32;
+    for (std::size_t epoch = 1; epoch <= numEpochs; ++epoch) {
+        const double epochLoss = trainer.trainEpoch(dataHandler.trainingData(), batchSize, rng);
+        if (epoch == 1 || epoch % 10 == 0) {
+            std::cout << "Epoch <" << epoch << ">: loss = " << epochLoss << '\n';
+        }
+    }
 
-	// create the neural network
-	using NetworkType = NeuralNetwork< NumericTraitsType, InitializerType >;
-	NetworkType nnet;
-	nnet.addLayer( std::make_shared< FullyConnectedLayerType >( 1, 30, LayerType::INPUT ) );
-	nnet.addLayer( std::make_shared< ActLayerType >( 30 ) );
-	nnet.addLayer( std::make_shared< FullyConnectedLayerType >( 30, 20, LayerType::HIDDEN ) );
-	nnet.addLayer( std::make_shared< ActLayerType >( 20 ) );
-	nnet.addLayer( std::make_shared< FullyConnectedLayerType >( 20, 10, LayerType::HIDDEN ) );
-	nnet.addLayer( std::make_shared< ActLayerType >( 10 ) );
-	nnet.addLayer( std::make_shared< FullyConnectedLayerType >( 10, 1, LayerType::HIDDEN ) );
-	nnet.finalize( );
-	nnet.printNetworkInfo( );
+    const std::string checkpointPath = (argc >= 3) ? argv[2] : "regression_checkpoint.safetensors";
+    nnet::saveCheckpoint(net, optimizer, checkpointPath, {{"epochs", std::to_string(numEpochs)}});
+    std::cout << "Saved Safetensors checkpoint to " << checkpointPath << '\n';
 
-	// create the network trainer
-	// using OptimizerType = SGDOptimizer< NetworkType >;
-	// using OptimizerType = NesterovMomentumOptimizer< NetworkType >;
-	// using OptimizerType = AdaGradOptimizer< NetworkType >;
-	// using OptimizerType = RMSPropOptimizer< NetworkType >;
-	using OptimizerType = RMSPropNestMomOptimizer< NetworkType >;
-	OptimizerType optimizer( nnet );
-	using NetworkTrainerType = NetworkTrainer< NetworkType, OptimizerType, MSELossFuction, DataHandlerType >;
-	NetworkTrainerType networkTrainer( nnet, optimizer, dataHandler );
-
-	auto computePrediction = [&]( auto const& data, std::ostream& os = std::cout ) {
-		for ( auto const& dataPair : data ) {
-			auto const& input = dataHandler.getInput( dataPair );
-			networkTrainer.computeForward( input );
-			os << input << " " << networkTrainer.getNetwork( ).getLastOutput( ) << std::endl;
-		}
-	};
-
-	// std::stringstream ss;
-	// std::size_t predCtr = 0;
-	for ( std::size_t i = 0; i < 100; ++i ) {
-		// if ( predCtr % 10 == 0 ) {
-		// 	ss << "../tests/data/evo/pred_"  << predCtr << ".data";
-		// 	std::ofstream OFS( ss.str( ).c_str( ) );
-		// 	computePrediction( OFS, dataHandler.getTrainingData( ) );
-		// 	OFS.close( );
-		// 	std::stringstream( ).swap( ss );
-		// }
-		// predCtr++;
-
-		auto epochLoss = networkTrainer.trainEpoch( 32 );
-		std::cout << "Epoch Loss <" << i << ">: " << epochLoss << std::endl;
-	}
-
-	// computePrediction( std::cout, dataHandler.getTrainingData( ) );
-	std::ofstream OFS_PREDICT( predictionFilePath );
-	computePrediction( dataHandler.getTrainingData( ), OFS_PREDICT );
-
-	networkTrainer.saveNetwork( "network_ser.txt" );
-
-	return 0;
+    return 0;
 }

@@ -1,88 +1,80 @@
-#ifndef BASE_INITIALIZER_HPP
-#define BASE_INITIALIZER_HPP
+#pragma once
 
-// System includes --------------------
-#include <random>
-#include <algorithm>
-#include <functional>
-
-// Own includes --------------------
+#include "utils/concepts.hpp"
 #include "utils/numeric-traits.hpp"
 
-namespace NNet { // begin NNet
-	/**
-	 *BaseInitializer.
-	 */
-	template< typename NumericTraitsType >
-	class BaseInitializer {
-	public: 	// public typedefs
-		using BaseInitializerType = BaseInitializer< NumericTraitsType >;
-		using NumericType = typename NumericTraitsType::NumericType;
-		using VectorXType = typename NumericTraitsType::VectorXType;
-		using MatrixXType = typename NumericTraitsType::MatrixXType;
-		using RandomEngineType = std::mt19937;
+#include <algorithm>
+#include <array>
+#include <cstddef>
+#include <cstdint>
+#include <functional>
+#include <random>
+#include <stdexcept>
 
-	private: 	// private typedefs
+namespace nnet {
 
-	public: 	//public member functions
-		BaseInitializer( )
-			: mRandUniformDist( 0.0, 1.0 ), mRandNormalDist( 0.0, 1.0 ) {
-			std::random_device rdev;
-			std::seed_seq::result_type data[ RandomEngineType::state_size ];
-			std::generate_n( data, RandomEngineType::state_size, std::ref( rdev ) );
+/**
+ * Base class for random weight initializers with both entropy-seeded and
+ * deterministic seed construction.
+ */
+template <NumericTraitsLike NumericTraitsType> class BaseInitializer {
+  public:
+    using NumericType = typename NumericTraitsType::NumericType;
+    using VectorXType = typename NumericTraitsType::VectorXType;
+    using MatrixXType = typename NumericTraitsType::MatrixXType;
+    using RandomEngineType = std::mt19937;
 
-			std::seed_seq prng_seed ( data, data + RandomEngineType::state_size );
-			mRandGen.seed(prng_seed);
-		}
-		BaseInitializer( BaseInitializer const& other ) = default ;
-		BaseInitializer( BaseInitializer&& other ) = default;
-		BaseInitializer& operator=( BaseInitializer const& rhs ) = default;
-		BaseInitializer& operator=( BaseInitializer&& rhs ) = default;
-		virtual ~BaseInitializer( ) = default;
+    BaseInitializer()
+        : mRandUniformDist(NumericType{0}, NumericType{1}), mRandNormalDist(NumericType{0}, NumericType{1}) {
+        std::random_device rdev;
+        std::array<std::seed_seq::result_type, RandomEngineType::state_size> data{};
+        std::generate(data.begin(), data.end(), std::ref(rdev));
+        std::seed_seq seedSeq(data.begin(), data.end());
+        mRandGen.seed(seedSeq);
+    }
 
-		// get/set member functions
-		RandomEngineType& getRandomEngine( ) { return mRandGen; }
+    explicit BaseInitializer(std::uint64_t seed)
+        : mRandUniformDist(NumericType{0}, NumericType{1}), mRandNormalDist(NumericType{0}, NumericType{1}) {
+        const auto lo = static_cast<std::uint32_t>(seed & 0xFFFFFFFFULL);
+        const auto hi = static_cast<std::uint32_t>((seed >> 32U) & 0xFFFFFFFFULL);
+        std::seed_seq seedSeq{lo, hi};
+        mRandGen.seed(seedSeq);
+    }
 
-		NumericType random( ) {
-			return mRandUniformDist( mRandGen );
-		}
-		NumericType randBernoulli( NumericType const input ) {
-			if ( random( ) < input )
-				return 1.0;
-			else
-				return 0.0;
-		}
+    BaseInitializer(BaseInitializer const&) = default;
+    BaseInitializer(BaseInitializer&&) noexcept = default;
+    BaseInitializer& operator=(BaseInitializer const&) = default;
+    BaseInitializer& operator=(BaseInitializer&&) noexcept = default;
+    virtual ~BaseInitializer() = default;
 
-		int randomInt( int const hiEx ) {
-			return int( std::floor( NumericType( hiEx ) * random( ) ) );
-		}
-		int randomInt( int const low, int const hiEx ) {
-			return low + int( std::floor( double( hiEx - low ) * random( ) ) );
-		}
-		NumericType randNormal( ) {
-			return mRandNormalDist( mRandGen );
-		}
-		NumericType randNormal(  NumericType const mean, NumericType const stdDev ) {
-			return stdDev * randNormal( ) + mean;
-		}
-		virtual void initWeightMat( MatrixXType& weightMat, std::size_t fanIns, std::size_t fanOuts ) = 0;
+    [[nodiscard]] RandomEngineType& randomEngine() noexcept { return mRandGen; }
 
-	private: 	//private member functions
+    [[nodiscard]] NumericType random() { return mRandUniformDist(mRandGen); }
 
-	public: 	//public data members
+    [[nodiscard]] NumericType randBernoulli(NumericType probability) {
+        return (random() < probability) ? NumericType{1} : NumericType{0};
+    }
 
-	private: 	//private data members
-		RandomEngineType mRandGen;
-		mutable std::uniform_real_distribution< > mRandUniformDist;
-		mutable std::normal_distribution< > mRandNormalDist;
-	}; // end of class BaseInitializer
+    [[nodiscard]] int randomInt(int hiExclusive) { return randomInt(0, hiExclusive); }
 
-} // end NNet
+    [[nodiscard]] int randomInt(int lowInclusive, int hiExclusive) {
+        if (lowInclusive >= hiExclusive) {
+            throw std::invalid_argument("randomInt requires lowInclusive < hiExclusive");
+        }
+        std::uniform_int_distribution<int> dist(lowInclusive, hiExclusive - 1);
+        return dist(mRandGen);
+    }
 
-namespace boost::serialization { // begin boost::serialization
-	template< typename ArchiveType, typename NumericTraitsType >
-	void serialize( ArchiveType &ar, NNet::BaseInitializer< NumericTraitsType > &obj, unsigned const /* version */ ) {
-	}
-} // end boost::serialization
+    [[nodiscard]] NumericType randNormal() { return mRandNormalDist(mRandGen); }
 
-#endif // BASE_INITIALIZER_HPP
+    [[nodiscard]] NumericType randNormal(NumericType mean, NumericType stdDev) { return stdDev * randNormal() + mean; }
+
+    virtual void initWeightMat(MatrixXType& weightMat, std::size_t fanIn, std::size_t fanOut) = 0;
+
+  private:
+    RandomEngineType mRandGen;
+    std::uniform_real_distribution<NumericType> mRandUniformDist;
+    std::normal_distribution<NumericType> mRandNormalDist;
+};
+
+} // namespace nnet

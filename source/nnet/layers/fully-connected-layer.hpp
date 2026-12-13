@@ -1,190 +1,153 @@
-#ifndef FULLY_CONNECTED_LAYER_HPP
-#define FULLY_CONNECTED_LAYER_HPP
+#pragma once
 
-// System includes --------------------
-#include <iostream>
-
-// Own includes --------------------
+#include "layers/base-layer.hpp"
+#include "utils/concepts.hpp"
 #include "utils/numeric-traits.hpp"
-#include "trainable-layer.hpp"
-#include "serialization/serialize.hpp"
 
-namespace NNet { // begin NNet
+#include <cstddef>
+#include <iostream>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+#include <string>
+#include <vector>
 
-	/**
-	 *FullyConnectedLayer.
-	 */
-	template< typename NumericTraitsType >
-	class FullyConnectedLayer
-		: public TrainableLayer< NumericTraitsType > {
-	public: 	// public typedefs
-		using TrainableLayerType = TrainableLayer< NumericTraitsType >;
-		using BaseLayerType = typename TrainableLayerType::BaseLayerType;
-		using NumericType = typename BaseLayerType::NumericType;
-		using VectorXType = typename BaseLayerType::VectorXType;
-		using MatrixXType = typename BaseLayerType::MatrixXType;
+namespace nnet {
 
-	private: 	// private typedefs
+/**
+ * Dense affine layer computing Y = W * X + b for column-batched input X (in x B).
+ * Weights have shape (numOutputs x numInputs) and biases have shape (numOutputs),
+ * matching standard PyTorch / Safetensors layout.
+ */
+template <NumericTraitsLike NumericTraitsType> class FullyConnectedLayer final : public BaseLayer<NumericTraitsType> {
+  public:
+    using BaseLayerType = BaseLayer<NumericTraitsType>;
+    using NumericType = typename BaseLayerType::NumericType;
+    using VectorXType = typename BaseLayerType::VectorXType;
+    using MatrixXType = typename BaseLayerType::MatrixXType;
 
-	public: 	//public member functions
-		FullyConnectedLayer( ) = delete;
-		explicit FullyConnectedLayer( std::size_t numInputs, std::size_t numOutputs, LayerType layerType )
-			: TrainableLayer< NumericTraitsType >( numInputs, numOutputs, layerType ),
-			mWeightMat( numInputs + 1, numOutputs ),
-			mWeightGradMat( numInputs + 1, numOutputs ),
-			mInputVec( numInputs + 1 ),
-			mOutputVec( numOutputs ),
-			mOutputDeltaVec( numInputs + 1 ) {
-			this -> resetWeightGradMat( );
-		}
-		explicit FullyConnectedLayer( std::size_t numInputs, std::size_t numOutputs, LayerType layerType, MatrixXType const& weightMat, MatrixXType const& weightGradMat, VectorXType const& inputVec, VectorXType const& outputVec, VectorXType const& outputDeltaVec )
-			: TrainableLayer< NumericTraitsType >( numInputs, numOutputs, layerType ),
-			mWeightMat( weightMat ),
-			mWeightGradMat( weightGradMat ),
-			mInputVec( inputVec ),
-			mOutputVec( outputVec ),
-			mOutputDeltaVec( outputDeltaVec ) {
-		}
+    explicit FullyConnectedLayer(std::size_t numInputs, std::size_t numOutputs, LayerType layerType = LayerType::HIDDEN)
+        : BaseLayerType(numInputs, numOutputs, layerType),
+          mWeights(MatrixXType::Zero(static_cast<Eigen::Index>(numOutputs), static_cast<Eigen::Index>(numInputs))),
+          mWeightGrad(MatrixXType::Zero(static_cast<Eigen::Index>(numOutputs), static_cast<Eigen::Index>(numInputs))),
+          mBias(VectorXType::Zero(static_cast<Eigen::Index>(numOutputs))),
+          mBiasGrad(VectorXType::Zero(static_cast<Eigen::Index>(numOutputs))) {}
 
-		FullyConnectedLayer( const FullyConnectedLayer &c ) = delete;
-		~FullyConnectedLayer( ) = default;
+    [[nodiscard]] std::string typeName() const override { return "fully_connected"; }
 
-		// get/set member functions
-		VectorXType& getInputVec( ) { return mInputVec; }
-		VectorXType const& getInputVec( ) const { return mInputVec; }
-		VectorXType& getOutputVec( ) override { return mOutputVec; }
-		VectorXType const& getOutputVec( ) const override { return mOutputVec; }
-		void setOutputVec( VectorXType const& outputVec ) { mOutputVec = outputVec; };
-		VectorXType& getOutputDeltaVec( ) override { return mOutputDeltaVec; }
-		VectorXType const& getOutputDeltaVec( ) const override { return mOutputDeltaVec; }
-		MatrixXType& getWeightMat( ) override { return mWeightMat; }
-		MatrixXType const& getWeightMat( ) const override { return mWeightMat; }
+    [[nodiscard]] nlohmann::json config() const override {
+        return nlohmann::json{
+            {"type", typeName()},
+            {"num_inputs", this->numInputs()},
+            {"num_outputs", this->numOutputs()},
+            {"layer_type", std::string(toString(this->layerType()))},
+        };
+    }
 
-		MatrixXType& getWeightGradMat( ) override { return mWeightGradMat; }
-		MatrixXType const& getWeightGradMat( ) const override { return mWeightGradMat; }
+    [[nodiscard]] MatrixXType& weights() noexcept { return mWeights; }
+    [[nodiscard]] MatrixXType const& weights() const noexcept { return mWeights; }
+    [[nodiscard]] MatrixXType& weightGrad() noexcept { return mWeightGrad; }
+    [[nodiscard]] MatrixXType const& weightGrad() const noexcept { return mWeightGrad; }
 
-		void resetWeightGradMat( ) override {
-			this -> getWeightGradMat( ).setZero( );
-		}
+    [[nodiscard]] VectorXType& bias() noexcept { return mBias; }
+    [[nodiscard]] VectorXType const& bias() const noexcept { return mBias; }
+    [[nodiscard]] VectorXType& biasGrad() noexcept { return mBiasGrad; }
+    [[nodiscard]] VectorXType const& biasGrad() const noexcept { return mBiasGrad; }
 
-		// self interface
-		void setNumNeurons( std::size_t n ) {
-			this -> setNumOutputs( n );
-		}
+    [[nodiscard]] MatrixXType predict(MatrixXType const& input) const override {
+        validateInput(input);
+        return (mWeights * input).colwise() + mBias;
+    }
 
-		// identifiers and information
-		void printLayerInfo( std::ostream& os = std::cout ) const override {
-			os << "Layer Type: " << this -> getLayerType( ) << std::endl;
-			os << "Inputs, Outputs: " << this -> getNumInputs( ) << ", " << this -> getNumOutputs( ) << std::endl;
-			os << "Outputs size: " << getOutputVec( ).size( ) << std::endl;
-			os << "Output delta size: " << getOutputDeltaVec( ).size( ) << std::endl;
-			os << "Weight Matrix <rows=#inputs, cols=#outputs>: " << getWeightMat( ).rows( ) << ", " << getWeightMat( ).cols( ) << std::endl;
-			os << "Weight Grad Matrix <rows=#inputs, cols=#outputs>: " << getWeightMat( ).rows( ) << ", " << getWeightMat( ).cols( ) << std::endl;
-		}
+    [[nodiscard]] MatrixXType forward(MatrixXType const& input) override {
+        validateInput(input);
+        mCachedInput = input;
+        return (mWeights * mCachedInput).colwise() + mBias;
+    }
 
-		// forward compute
-		void forwardCompute( VectorXType const& inputVec, VectorXType &outputVec ) override {
-			mInputVec << inputVec, 1.0;
-			outputVec = getWeightMat( ).transpose( ) * mInputVec;
-			mOutputVec = outputVec;
-		}
+    [[nodiscard]] MatrixXType backward(MatrixXType const& upstreamDelta) override {
+        if (mCachedInput.size() == 0) {
+            throw std::logic_error("FullyConnectedLayer::backward called before forward");
+        }
+        if (upstreamDelta.rows() != static_cast<Eigen::Index>(this->numOutputs()) ||
+            upstreamDelta.cols() != mCachedInput.cols()) {
+            throw std::invalid_argument("FullyConnectedLayer::backward upstream gradient shape mismatch");
+        }
+        mWeightGrad.noalias() += upstreamDelta * mCachedInput.transpose();
+        mBiasGrad.noalias() += upstreamDelta.rowwise().sum();
+        return mWeights.transpose() * upstreamDelta;
+    }
 
-		// backward compute
-		void backwardCompute( VectorXType const& /* inputVec */, VectorXType const& /* outputVec */, VectorXType const& inputDeltaVec, VectorXType& outputDeltaVec ) override {
-			// std::cout << "Backward Compute: " << std::endl;
-			// std::cout << "mInputVec: " << std::endl
-			// 		  << mInputVec << std::endl;
-			// std::cout << "inputDeltaVec: " << std::endl
-			// 		  << inputDeltaVec.transpose( ) << std::endl;
-			mWeightGradMat += mInputVec * inputDeltaVec.transpose( );
-			// std::cout << "WeightGradMat: " << std::endl
-			// 		  << mWeightGradMat << std::endl;
-			outputDeltaVec = getWeightMat( ) * inputDeltaVec;
-			auto rows = outputDeltaVec.rows( );
-			outputDeltaVec = outputDeltaVec.segment( 0, rows - 1 );
-			mOutputDeltaVec = outputDeltaVec;
-		};
+    [[nodiscard]] std::vector<ParameterView<NumericType>> parameters() override {
+        using MapType = typename ParameterView<NumericType>::MapType;
+        std::vector<ParameterView<NumericType>> views;
+        views.reserve(2);
+        views.push_back(ParameterView<NumericType>{
+            .name = "weight",
+            .value = MapType(mWeights.data(), mWeights.rows(), mWeights.cols()),
+            .grad = MapType(mWeightGrad.data(), mWeightGrad.rows(), mWeightGrad.cols()),
+            .shape = {this->numOutputs(), this->numInputs()},
+            .kind = ParamKind::WEIGHT,
+            .fanIn = this->numInputs(),
+            .fanOut = this->numOutputs(),
+        });
+        views.push_back(ParameterView<NumericType>{
+            .name = "bias",
+            .value = MapType(mBias.data(), mBias.rows(), 1),
+            .grad = MapType(mBiasGrad.data(), mBiasGrad.rows(), 1),
+            .shape = {this->numOutputs()},
+            .kind = ParamKind::BIAS,
+            .fanIn = this->numInputs(),
+            .fanOut = this->numOutputs(),
+        });
+        return views;
+    }
 
-		bool operator==( FullyConnectedLayer const& other ) const {
-			return ( mWeightMat == other.getWeightMat() &&
-					 mWeightGradMat == other.getWeightGradMat() &&
-					 mInputVec == other.getInputVec() &&
-					 mOutputVec == other.getOutputVec() &&
-					 mOutputDeltaVec == other.getOutputDeltaVec() );
-		}
+    [[nodiscard]] std::vector<ConstParameterView<NumericType>> constParameters() const override {
+        using ConstMapType = typename ConstParameterView<NumericType>::ConstMapType;
+        std::vector<ConstParameterView<NumericType>> views;
+        views.reserve(2);
+        views.push_back(ConstParameterView<NumericType>{
+            .name = "weight",
+            .value = ConstMapType(mWeights.data(), mWeights.rows(), mWeights.cols()),
+            .shape = {this->numOutputs(), this->numInputs()},
+            .kind = ParamKind::WEIGHT,
+        });
+        views.push_back(ConstParameterView<NumericType>{
+            .name = "bias",
+            .value = ConstMapType(mBias.data(), mBias.rows(), 1),
+            .shape = {this->numOutputs()},
+            .kind = ParamKind::BIAS,
+        });
+        return views;
+    }
 
-		virtual bool equalTo( BaseLayerType const& other ) const override {
-			bool equals = false;
-			if ( FullyConnectedLayer const* fco = dynamic_cast< FullyConnectedLayer const * >( &other ) ) {
-				equals = operator==( *fco );
-			}
-			return equals;
-		}
-	private: 	//private member functions
+    void printLayerInfo(std::ostream& os = std::cout) const override {
+        os << "Layer Type: " << this->layerType() << " (" << typeName() << ")\n";
+        os << "Inputs, Outputs: " << this->numInputs() << ", " << this->numOutputs() << '\n';
+        os << "Weight Matrix <rows=#outputs, cols=#inputs>: " << mWeights.rows() << ", " << mWeights.cols() << '\n';
+        os << "Bias Vector <rows=#outputs>: " << mBias.rows() << '\n';
+    }
 
-	public: 	//public data members
+    [[nodiscard]] bool equalTo(BaseLayerType const& other) const override {
+        auto const* fc = dynamic_cast<FullyConnectedLayer const*>(&other);
+        if (fc == nullptr) {
+            return false;
+        }
+        return mWeights == fc->mWeights && mBias == fc->mBias;
+    }
 
-	private: 	//private data members
-		MatrixXType mWeightMat, mWeightGradMat;
-		VectorXType mInputVec, mOutputVec;
-		VectorXType mOutputDeltaVec;
-	}; // end of class FullyConnectedLayer
+  private:
+    void validateInput(MatrixXType const& input) const {
+        if (input.rows() != static_cast<Eigen::Index>(this->numInputs()) || input.cols() == 0) {
+            throw std::invalid_argument("FullyConnectedLayer input shape mismatch");
+        }
+    }
 
-} // end NNet
+    MatrixXType mWeights;
+    MatrixXType mWeightGrad;
+    VectorXType mBias;
+    VectorXType mBiasGrad;
+    MatrixXType mCachedInput;
+};
 
-namespace boost::serialization { // begin boost::serialization
-	template< typename ArchiveType, typename NumericTraitsType >
-	void serialize( ArchiveType &ar, NNet::FullyConnectedLayer< NumericTraitsType >& obj, unsigned const /* version */ ) {
-		ar & boost::serialization::base_object< NNet::TrainableLayer< NumericTraitsType > >( obj );
-		ar & obj.getWeightMat();
-		ar & obj.getWeightGradMat();
-		ar & obj.getInputVec();
-		ar & obj.getOutputVec();
-		ar & obj.getOutputDeltaVec();
-	}
-
-	template< typename ArchiveType, typename NumericTraitsType >
-	void save_construct_data( ArchiveType &ar, NNet::FullyConnectedLayer< NumericTraitsType > const* obj, unsigned const /* version */ ) {
-		std::size_t numInputs, numOutputs;
-		NNet::LayerType layer_type;
-		numInputs = obj->getNumInputs();
-		numOutputs = obj->getNumOutputs();
-		layer_type = obj->getLayerType();
-		ar << numInputs;
-		ar << numOutputs;
-		ar << layer_type;
-
-		auto const& weightMat = obj->getWeightMat();
-		auto const& weightGradMat = obj->getWeightGradMat();
-		auto const& inputVec = obj->getInputVec();
-		auto const& outputVec = obj->getOutputVec();
-		auto const& outputDeltaVec = obj->getOutputDeltaVec();
-		ar << weightMat;
-		ar << weightGradMat;
-		ar << inputVec;
-		ar << outputVec;
-		ar << outputDeltaVec;
-	}
-
-	template< typename ArchiveType, typename NumericTraitsType >
-	void load_construct_data( ArchiveType &ar, NNet::FullyConnectedLayer< NumericTraitsType >* obj, unsigned const /* version */ ) {
-		std::size_t numInputs, numOutputs;
-		NNet::LayerType layer_type;
-		ar >> numInputs;
-		ar >> numOutputs;
-		ar >> layer_type;
-
-		typename NNet::FullyConnectedLayer< NumericTraitsType >::MatrixXType weightMat, weightGradMat;
-		typename NNet::FullyConnectedLayer< NumericTraitsType >::VectorXType inputVec, outputVec, outputDeltaVec;
-		ar >> weightMat;
-		ar >> weightGradMat;
-		ar >> inputVec;
-		ar >> outputVec;
-		ar >> outputDeltaVec;
-
-		::new( obj )NNet::FullyConnectedLayer< NumericTraitsType >( numInputs, numOutputs, layer_type, weightMat, weightGradMat, inputVec, outputVec, outputDeltaVec );
-	}
-
-} // end boost::serialization
-
-#endif // FULLY_CONNECTED_LAYER_HPP
+} // namespace nnet

@@ -1,6 +1,8 @@
-## -------------- ##
-## Add To Project ##
-## -------------- ##
-add_subdirectory(regression)
-add_subdirectory(minst)
-add_subdirectory(gtest)
+if(NNET_BUILD_TESTS)
+    add_subdirectory(gtest)
+endif()
+
+if(NNET_BUILD_EXAMPLES)
+    add_subdirectory(regression)
+    add_subdirectory(mnist)
+endif()

@@ -1,29 +1,20 @@
-## ---------------------- ##
-## Project: various tests ##
-## ---------------------- ##
-project( run-tests )
-message(STATUS "PROCESSING ${PROJECT_NAME}")
+add_executable(nnet-tests
+    test_activations.cpp
+    test_data_handlers.cpp
+    test_layers_and_init.cpp
+    test_losses.cpp
+    test_optimizers.cpp
+    test_safetensors.cpp
+    test_training_and_convergence.cpp
+)
 
-## -------- ##
-## Includes ##
-## -------- ##
-sdk_list_header_files(HEADER_FILES)
-sdk_list_source_files(SOURCE_FILES)
+target_compile_features(nnet-tests PRIVATE cxx_std_20)
+target_compile_options(nnet-tests PRIVATE
+    $<$<CXX_COMPILER_ID:GNU,Clang,AppleClang>:-Wall -Wextra -Wpedantic>
+)
+target_link_libraries(nnet-tests PRIVATE
+    nnet::nnet
+    GTest::gtest_main
+)
 
-## ---------- ##
-## Executable ##
-## ---------- ##
-message( STATUS "HEADER_FILES: ${HEADER_FILES}" )
-message( STATUS "SOURCE_FILES: ${SOURCE_FILES}" )
-add_executable(${PROJECT_NAME} ${HEADER_FILES} ${SOURCE_FILES})
-sdk_setup_project_bin(${PROJECT_NAME})
-add_dependencies(${PROJECT_NAME} nnet )
-target_link_libraries(${PROJECT_NAME} gtest gmock gtest_main ${LIBS} ${EXTRA_LIBS})
-
-# macro(package_add_test TESTNAME)
-#     add_executable(${TESTNAME} ${ARGN})
-#     target_link_libraries(${TESTNAME} gtest gmock gtest_main)
-#     add_test(NAME ${TESTNAME} COMMAND ${TESTNAME})
-#     set_target_properties(${TESTNAME} PROPERTIES FOLDER tests)
-# endmacro()
-# package_add_test( dumbtest test.cpp )
+gtest_discover_tests(nnet-tests)

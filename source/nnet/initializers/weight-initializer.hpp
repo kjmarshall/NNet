@@ -1,138 +1,129 @@
-#ifndef WEIGHT_INITIALIZER_HPP
-#define WEIGHT_INITIALIZER_HPP
+#pragma once
 
-// Own includes --------------------
-#include "base-initializer.hpp"
+#include "initializers/base-initializer.hpp"
+#include "utils/concepts.hpp"
 
-namespace NNet { // begin NNet
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <stdexcept>
 
-	/**
-	 *GaussInitializer.
-	 */
-	template< typename NumericTraitsType >
-	class GaussInitializer
-		: public BaseInitializer< NumericTraitsType > {
-	public: 	// public typedefs
-		using BaseInitializerType = BaseInitializer< NumericTraitsType >;
-		using NumericType = typename BaseInitializerType::NumericType;
-		using VectorXType = typename BaseInitializerType::VectorXType;
-		using MatrixXType = typename BaseInitializerType::MatrixXType;
+namespace nnet {
 
-	private: 	// private typedefs
+/**
+ * Gaussian weight initializer: W ~ N(mean, stdDev^2).
+ */
+template <NumericTraitsLike NumericTraitsType>
+class GaussInitializer final : public BaseInitializer<NumericTraitsType> {
+  public:
+    using BaseInitializerType = BaseInitializer<NumericTraitsType>;
+    using NumericType = typename BaseInitializerType::NumericType;
+    using MatrixXType = typename BaseInitializerType::MatrixXType;
 
-	public: 	//public member functions
-		GaussInitializer( )
-			: BaseInitializer< NumericTraitsType >( ) {
-		}
-		GaussInitializer( GaussInitializer const& other ) = default;
-		GaussInitializer( GaussInitializer&& other ) = default;
-		GaussInitializer& operator=( GaussInitializer const& rhs ) = default;
-		GaussInitializer& operator=( GaussInitializer&& rhs ) = default;
-		~GaussInitializer( ) = default;
+    explicit GaussInitializer(NumericType mean = NumericType{0}, NumericType stdDev = NumericType{1})
+        : BaseInitializerType(), mMean(mean), mStdDev(stdDev) {
+        validateStdDev();
+    }
 
-		void initWeightMat( MatrixXType& weightMat, std::size_t /* fanIns */, std::size_t /* fanOuts */ ) override {
-			weightMat = weightMat.unaryExpr( [this]( auto const& /* dummy */ ) {
-					return this -> randNormal( );
-				} );
-		}
-	private: 	//private member functions
+    explicit GaussInitializer(std::uint64_t seed, NumericType mean = NumericType{0},
+                              NumericType stdDev = NumericType{1})
+        : BaseInitializerType(seed), mMean(mean), mStdDev(stdDev) {
+        validateStdDev();
+    }
 
-	public: 	//public data members
+    void initWeightMat(MatrixXType& weightMat, std::size_t /*fanIn*/, std::size_t /*fanOut*/) override {
+        for (Eigen::Index col = 0; col < weightMat.cols(); ++col) {
+            for (Eigen::Index row = 0; row < weightMat.rows(); ++row) {
+                weightMat(row, col) = this->randNormal(mMean, mStdDev);
+            }
+        }
+    }
 
-	private: 	//private data members
+  private:
+    void validateStdDev() const {
+        if (!std::isfinite(mMean) || !std::isfinite(mStdDev) || mStdDev < NumericType{0}) {
+            throw std::invalid_argument("GaussInitializer requires finite mean and non-negative stdDev");
+        }
+    }
 
-	}; // end of class GaussInitializer
+    NumericType mMean;
+    NumericType mStdDev;
+};
 
-	/**
-	 *GlorotInitializer.
-	 */
-	template< typename NumericTraitsType >
-	class GlorotInitializer
-		: public BaseInitializer< NumericTraitsType >{
-	public: 	// public typedefs
-		using BaseInitializerType = BaseInitializer< NumericTraitsType >;
-		using NumericType = typename BaseInitializerType::NumericType;
-		using VectorXType = typename BaseInitializerType::VectorXType;
-		using MatrixXType = typename BaseInitializerType::MatrixXType;
+/**
+ * Glorot / Xavier normal initializer (Glorot & Bengio, 2010):
+ *   W ~ N(0, sqrt(2 / (fanIn + fanOut))^2).
+ */
+template <NumericTraitsLike NumericTraitsType>
+class GlorotInitializer final : public BaseInitializer<NumericTraitsType> {
+  public:
+    using BaseInitializerType = BaseInitializer<NumericTraitsType>;
+    using NumericType = typename BaseInitializerType::NumericType;
+    using MatrixXType = typename BaseInitializerType::MatrixXType;
 
-	private: 	// private typedefs
+    GlorotInitializer() = default;
+    explicit GlorotInitializer(std::uint64_t seed) : BaseInitializerType(seed) {}
 
-	public: 	//public member functions
-		GlorotInitializer( )
-			: BaseInitializer< NumericTraitsType >( ) {
-		}
-		GlorotInitializer( GlorotInitializer const& other ) = default;
-		GlorotInitializer( GlorotInitializer&& other ) = default;
-		GlorotInitializer& operator=( GlorotInitializer const& rhs ) = default;
-		GlorotInitializer& operator=( GlorotInitializer&& rhs ) = default;
-		~GlorotInitializer( ) = default;
+    void initWeightMat(MatrixXType& weightMat, std::size_t fanIn, std::size_t fanOut) override {
+        if (fanIn + fanOut == 0) {
+            throw std::invalid_argument("GlorotInitializer requires fanIn + fanOut > 0");
+        }
+        const NumericType stdDev = std::sqrt(NumericType{2} / static_cast<NumericType>(fanIn + fanOut));
+        for (Eigen::Index col = 0; col < weightMat.cols(); ++col) {
+            for (Eigen::Index row = 0; row < weightMat.rows(); ++row) {
+                weightMat(row, col) = this->randNormal(NumericType{0}, stdDev);
+            }
+        }
+    }
+};
 
-		void initWeightMat( MatrixXType& weightMat, std::size_t fanIns, std::size_t fanOuts ) override {
-			NumericType stdDev = 2.0 / ( fanIns + fanOuts );
-			weightMat = weightMat.unaryExpr( [&,this]( auto const& /* dummy */ ) {
-					return this -> randNormal( 0.0, stdDev );
-				} );
-		}
-	private: 	//private member functions
+/**
+ * He / Kaiming normal initializer (He et al., 2015):
+ *   W ~ N(0, sqrt(2 / fanIn)^2).
+ */
+template <NumericTraitsLike NumericTraitsType> class HeInitializer final : public BaseInitializer<NumericTraitsType> {
+  public:
+    using BaseInitializerType = BaseInitializer<NumericTraitsType>;
+    using NumericType = typename BaseInitializerType::NumericType;
+    using MatrixXType = typename BaseInitializerType::MatrixXType;
 
-	public: 	//public data members
+    HeInitializer() = default;
+    explicit HeInitializer(std::uint64_t seed) : BaseInitializerType(seed) {}
 
-	private: 	//private data members
+    void initWeightMat(MatrixXType& weightMat, std::size_t fanIn, std::size_t /*fanOut*/) override {
+        if (fanIn == 0) {
+            throw std::invalid_argument("HeInitializer requires fanIn > 0");
+        }
+        const NumericType stdDev = std::sqrt(NumericType{2} / static_cast<NumericType>(fanIn));
+        for (Eigen::Index col = 0; col < weightMat.cols(); ++col) {
+            for (Eigen::Index row = 0; row < weightMat.rows(); ++row) {
+                weightMat(row, col) = this->randNormal(NumericType{0}, stdDev);
+            }
+        }
+    }
+};
 
-	}; // end of class GlorotInitializer
+/**
+ * Zero weight initializer (primarily useful for deterministic unit testing).
+ */
+template <NumericTraitsLike NumericTraitsType> class ZeroInitializer final : public BaseInitializer<NumericTraitsType> {
+  public:
+    using BaseInitializerType = BaseInitializer<NumericTraitsType>;
+    using MatrixXType = typename BaseInitializerType::MatrixXType;
 
-	/**
-	*HeInitializer.
-	*/
-	template< typename NumericTraitsType >
-	class HeInitializer
-		: public BaseInitializer< NumericTraitsType >{
-	public: 	// public typedefs
-		using BaseInitializerType = BaseInitializer< NumericTraitsType >;
-		using NumericType = typename BaseInitializerType::NumericType;
-		using VectorXType = typename BaseInitializerType::VectorXType;
-		using MatrixXType = typename BaseInitializerType::MatrixXType;
+    ZeroInitializer() = default;
 
-	private: 	// private typedefs
+    void initWeightMat(MatrixXType& weightMat, std::size_t /*fanIn*/, std::size_t /*fanOut*/) override {
+        weightMat.setZero();
+    }
+};
 
-	public: 	//public member functions
-		HeInitializer( )
-			: BaseInitializer< NumericTraitsType >( ) {
-		}
-		HeInitializer( HeInitializer const& c ) = default;
-		HeInitializer( HeInitializer&& other ) = default;
-		HeInitializer& operator=( HeInitializer const& rhs ) = default;
-		HeInitializer& operator=( HeInitializer&& rhs ) = default;
-		~HeInitializer( ) = default;
+static_assert(WeightInitializer<GaussInitializer<DoubleTraits>, DoubleTraits>);
+static_assert(WeightInitializer<GlorotInitializer<DoubleTraits>, DoubleTraits>);
+static_assert(WeightInitializer<HeInitializer<DoubleTraits>, DoubleTraits>);
+static_assert(WeightInitializer<ZeroInitializer<DoubleTraits>, DoubleTraits>);
 
-		void initWeightMat( MatrixXType& weightMat, std::size_t fanIns, std::size_t /* fanOuts */ ) override {
-			NumericType stdDev = 2.0 / ( fanIns );
-			weightMat = weightMat.unaryExpr( [&,this]( auto const& /* dummy */ ) {
-					return this -> randNormal( 0.0, stdDev );
-				} );
-		}
-	private: 	//private member functions
+static_assert(WeightInitializer<GlorotInitializer<FloatTraits>, FloatTraits>);
+static_assert(WeightInitializer<HeInitializer<FloatTraits>, FloatTraits>);
 
-	public: 	//public data members
-
-	private: 	//private data members
-
-	}; // end of class HeInitializer
-
-} // end NNet
-
-namespace boost::serialization { // begin boost::serialization
-	template< typename ArchiveType, typename NumericTraitsType >
-	void serialize( ArchiveType & /* ar */, NNet::GaussInitializer< NumericTraitsType > & /* obj */, unsigned const /* version */ ) {
-	}
-
-	template< typename ArchiveType, typename NumericTraitsType >
-	void serialize( ArchiveType & /* ar */, NNet::GlorotInitializer< NumericTraitsType > & /* obj */, unsigned const /* version */ ) {
-	}
-
-	template< typename ArchiveType, typename NumericTraitsType >
-	void serialize( ArchiveType & /* ar */, NNet::HeInitializer< NumericTraitsType > & /*  obj */, unsigned const /* version */ ) {
-	}
-} // end boost::serialization
-
-#endif // WEIGHT_INITIALIZER_HPP
+} // namespace nnet

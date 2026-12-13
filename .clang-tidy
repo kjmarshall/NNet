@@ -1,0 +1,35 @@
+Checks: >
+  -*,
+  bugprone-*,
+  performance-*,
+  modernize-*,
+  readability-*,
+  cppcoreguidelines-*,
+  google-explicit-constructor,
+  google-build-namespaces,
+  -modernize-use-trailing-return-type,
+  -readability-magic-numbers,
+  -cppcoreguidelines-avoid-magic-numbers,
+  -readability-identifier-length,
+  -cppcoreguidelines-pro-bounds-pointer-arithmetic,
+  -cppcoreguidelines-pro-type-reinterpret-cast
+HeaderFilterRegex: 'source/.*'
+WarningsAsErrors: ''
+FormatStyle: file
+CheckOptions:
+  readability-identifier-naming.ClassCase:             CamelCase
+  readability-identifier-naming.StructCase:            CamelCase
+  readability-identifier-naming.EnumCase:              CamelCase
+  readability-identifier-naming.TypeAliasCase:         CamelCase
+  readability-identifier-naming.TypedefCase:           CamelCase
+  readability-identifier-naming.TemplateParameterCase: CamelCase
+  readability-identifier-naming.FunctionCase:          camelBack
+  readability-identifier-naming.VariableCase:          camelBack
+  readability-identifier-naming.ParameterCase:         camelBack
+  readability-identifier-naming.PrivateMemberPrefix:   m
+  readability-identifier-naming.PrivateMemberCase:     CamelCase
+  readability-identifier-naming.ProtectedMemberPrefix: m
+  readability-identifier-naming.ProtectedMemberCase:   CamelCase
+  readability-identifier-naming.NamespaceCase:         lower_case
+  readability-identifier-naming.ClassConstantCase:     UPPER_CASE
+  readability-identifier-naming.GlobalConstantCase:    UPPER_CASE

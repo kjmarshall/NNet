@@ -1,139 +1,126 @@
-#ifndef BASE_LAYER_HPP
-#define BASE_LAYER_HPP
+#pragma once
 
-// System includes --------------------
+#include "layers/parameter-view.hpp"
+#include "utils/concepts.hpp"
+#include "utils/numeric-traits.hpp"
+
 #include <cstddef>
 #include <iostream>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <vector>
 
-namespace NNet { // begin NNet
+namespace nnet {
 
-	enum class LayerType : unsigned char { INPUT, HIDDEN, ACTIVATION, OUTPUT, UNKNOWN };
+enum class LayerType : unsigned char { INPUT, HIDDEN, ACTIVATION, OUTPUT, UNKNOWN };
 
-	std::ostream& operator<<( std::ostream& os, LayerType layerType ) {
-		switch ( layerType ) {
-		case LayerType::INPUT: os << "input"; break;
-		case LayerType::HIDDEN: os << "hidden"; break;
-		case LayerType::ACTIVATION: os << "activation"; break;
-		case LayerType::OUTPUT: os << "output"; break;
-		case LayerType::UNKNOWN: os << "unknown"; break;
-		default:
-			os << "unknown";
-		}
-		return os;
-	}
+[[nodiscard]] inline std::string_view toString(LayerType layerType) noexcept {
+    switch (layerType) {
+    case LayerType::INPUT:
+        return "input";
+    case LayerType::HIDDEN:
+        return "hidden";
+    case LayerType::ACTIVATION:
+        return "activation";
+    case LayerType::OUTPUT:
+        return "output";
+    case LayerType::UNKNOWN:
+        return "unknown";
+    }
+    return "unknown";
+}
 
-	/**
-	 *BaseLayer.
-	 */
-	template< typename NumericTraitsType >
-	class BaseLayer {
-	public: 	// public typedefs
-		using BaseLayerType = BaseLayer< NumericTraitsType >;
-		using NumericType = typename NumericTraitsType::NumericType;
-		using VectorXType = typename NumericTraitsType::VectorXType;
-		using MatrixXType = typename NumericTraitsType::MatrixXType;
+[[nodiscard]] inline LayerType layerTypeFromString(std::string_view name) {
+    if (name == "input") {
+        return LayerType::INPUT;
+    }
+    if (name == "hidden") {
+        return LayerType::HIDDEN;
+    }
+    if (name == "activation") {
+        return LayerType::ACTIVATION;
+    }
+    if (name == "output") {
+        return LayerType::OUTPUT;
+    }
+    if (name == "unknown") {
+        return LayerType::UNKNOWN;
+    }
+    throw std::invalid_argument("Unknown LayerType: " + std::string(name));
+}
 
-	private: 	// private typedefs
+inline std::ostream& operator<<(std::ostream& os, LayerType layerType) {
+    os << toString(layerType);
+    return os;
+}
 
-	public: 	//public member functions
-		BaseLayer( ) = default;
-		explicit BaseLayer( std::size_t numInputs, std::size_t numOutputs, LayerType layerType )
-			: mNumInputs( numInputs ), mNumOutputs( numOutputs ), mLayerType( layerType ) {
-		}
-		BaseLayer( BaseLayer const& other ) = default;
-		BaseLayer( BaseLayer&& other ) = default;
-		BaseLayer& operator=( BaseLayer const& rhs ) = default;
-		BaseLayer& operator=( BaseLayer&& rhs ) = default;
-		virtual ~BaseLayer( ) = default;
+/**
+ * Polymorphic layer interface operating on column-major batches of shape
+ * (numFeatures x batchSize).
+ */
+template <NumericTraitsLike NumericTraitsType> class BaseLayer {
+  public:
+    using BaseLayerType = BaseLayer<NumericTraitsType>;
+    using NumericType = typename NumericTraitsType::NumericType;
+    using VectorXType = typename NumericTraitsType::VectorXType;
+    using MatrixXType = typename NumericTraitsType::MatrixXType;
 
-		// get/set member functions
-		std::size_t getNumInputs( ) const { return mNumInputs; }
-		void setNumInputs( std::size_t numInputs ) { mNumInputs = numInputs; }
-		std::size_t getNumOutputs( ) const { return mNumOutputs; }
-		void setNumOutputs( std::size_t numOutputs ) { mNumOutputs = numOutputs; }
-		LayerType getLayerType( ) const { return mLayerType; }
-		void setLayerType( LayerType layerType ) { mLayerType = layerType; }
-		virtual VectorXType& getOutputVec( ) = 0;
-		virtual VectorXType const& getOutputVec( ) const = 0;
-		virtual void setOutputVec( VectorXType const& outputVec ) = 0;
-		virtual VectorXType& getOutputDeltaVec( ) = 0;
-		virtual VectorXType const& getOutputDeltaVec( ) const = 0;
+    BaseLayer(std::size_t numInputs, std::size_t numOutputs, LayerType layerType)
+        : mNumInputs(numInputs), mNumOutputs(numOutputs), mLayerType(layerType) {
+        if (mNumInputs == 0 || mNumOutputs == 0) {
+            throw std::invalid_argument("Layer input and output dimensions must be positive");
+        }
+    }
 
-		// identifiers and information
-		virtual void printLayerInfo( std::ostream& os = std::cout ) const = 0;
-		virtual bool isTrainableLayer( ) const = 0;
+    BaseLayer(BaseLayer const&) = delete;
+    BaseLayer(BaseLayer&&) = delete;
+    BaseLayer& operator=(BaseLayer const&) = delete;
+    BaseLayer& operator=(BaseLayer&&) = delete;
+    virtual ~BaseLayer() = default;
 
-		// forward compute
-		virtual void forwardCompute( VectorXType const& inputVec, VectorXType &outputVec ) = 0;
+    [[nodiscard]] std::size_t numInputs() const noexcept { return mNumInputs; }
+    [[nodiscard]] std::size_t numOutputs() const noexcept { return mNumOutputs; }
+    [[nodiscard]] LayerType layerType() const noexcept { return mLayerType; }
 
-		// backward compute
-		virtual void backwardCompute( VectorXType const& inputVec, VectorXType const& outputVec,
-									  VectorXType const& inputDeltaVec, VectorXType& outputDeltaVec ) = 0;
+    [[nodiscard]] virtual std::string typeName() const = 0;
+    [[nodiscard]] virtual nlohmann::json config() const = 0;
 
-		bool operator==( BaseLayerType const& other ) const {
-			return ( mNumInputs == other.getNumInputs() &&
-					 mNumOutputs == other.getNumOutputs() &&
-					 mLayerType == other.getLayerType() &&
-					 this->equalTo( other ) );
-		}
+    /// Stateless batched inference: input shape (numInputs x batchSize) -> (numOutputs x batchSize).
+    [[nodiscard]] virtual MatrixXType predict(MatrixXType const& input) const = 0;
 
-		virtual bool equalTo( BaseLayerType const& other ) const = 0;
+    /// Stateful batched forward pass caching quantities required by backward().
+    [[nodiscard]] virtual MatrixXType forward(MatrixXType const& input) = 0;
 
-	private: 	//private member functions
+    /// Backpropagates upstream gradient (numOutputs x batchSize) -> (numInputs x batchSize)
+    /// and accumulates gradients for any trainable parameters.
+    [[nodiscard]] virtual MatrixXType backward(MatrixXType const& upstreamDelta) = 0;
 
-	public: 	//public data members
+    [[nodiscard]] virtual std::vector<ParameterView<NumericType>> parameters() { return {}; }
+    [[nodiscard]] virtual std::vector<ConstParameterView<NumericType>> constParameters() const { return {}; }
 
-	private: 	//private data members
-		std::size_t mNumInputs, mNumOutputs;
-		LayerType mLayerType;
-	}; // end of class BaseLayer
+    [[nodiscard]] bool isTrainable() const { return !constParameters().empty(); }
 
-} // end NNet
+    virtual void zeroGrad() {
+        for (auto& param : parameters()) {
+            param.grad.setZero();
+        }
+    }
 
-namespace boost::serialization { // begin boost::serialization
-	// Serialization for the NNet::LayerType enumerator
-	template< typename ArchiveType >
-	void serialize( ArchiveType &ar, NNet::LayerType &obj, unsigned const /* version */ ) {
-		ar & obj;
-	}
+    virtual void printLayerInfo(std::ostream& os = std::cout) const = 0;
 
-	template< typename ArchiveType, typename NumericTraitsType >
-	void serialize( ArchiveType &ar, NNet::BaseLayer< NumericTraitsType >& obj, unsigned const /* version */ ) {
-		std::size_t numInputs = obj.getNumInputs();
-		std::size_t numOutputs = obj.getNumOutputs();
-		NNet::LayerType layerType = obj.getLayerType();
-		ar & numInputs;
-		ar & numOutputs;
-		ar & layerType;
-		// note that since these are lvalue quantities they must be set in the loaded object
-		// if we built had instead built in lvalue reference returns, the values would be set
-		// in the ar & operations
-		obj.setNumInputs( numInputs );
-		obj.setNumOutputs( numOutputs );
-		obj.setLayerType( layerType );
-	}
+    [[nodiscard]] virtual bool equalTo(BaseLayerType const& other) const = 0;
 
-	template< typename ArchiveType, typename NumericTraitsType >
-	void save_construct_data( ArchiveType &ar, NNet::BaseLayer< NumericTraitsType > const* obj, unsigned const /* version */ ) {
-		std::size_t numInputs = obj->getNumInputs();
-		std::size_t numOutputs = obj->getNumOutputs();
-		NNet::LayerType layerType = obj->getLayerType();
-		ar << numInputs;
-		ar << numOutputs;
-		ar << layerType;
-	}
+    [[nodiscard]] bool operator==(BaseLayerType const& other) const {
+        return mNumInputs == other.mNumInputs && mNumOutputs == other.mNumOutputs && mLayerType == other.mLayerType &&
+               this->equalTo(other);
+    }
 
-	template< typename ArchiveType, typename NumericTraitsType >
-	void load_construct_data( ArchiveType &ar, NNet::BaseLayer< NumericTraitsType >* obj, unsigned const /* version */ ) {
-		std::size_t numInputs;
-		std::size_t numOutputs;
-		NNet::LayerType layerType;
-		ar >> numInputs;
-		ar >> numOutputs;
-		ar >> layerType;
-		::new( obj )NNet::BaseLayer< NumericTraitsType >( numInputs, numOutputs, layerType );
-	}
+  private:
+    std::size_t mNumInputs;
+    std::size_t mNumOutputs;
+    LayerType mLayerType;
+};
 
-} // end boost::serialization
-
-#endif // BASE_LAYER_HPP
+} // namespace nnet
