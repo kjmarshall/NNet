@@ -191,6 +191,18 @@ TEST(Training, ExactSampleWeightedEpochLossAndOnlineSingleSample) {
     EXPECT_EQ(batchesSeen, 3U);
     EXPECT_NEAR(epochLoss, manualSum / 10.0, 1e-7);
 
+    // dropLast = true drops trailing partial batch (< batchSize) and rejects dataset.size() < batchSize.
+    std::size_t droppedBatches = 0;
+    (void)trainer.trainEpoch(
+        dataset, 4, rng,
+        [&](std::size_t /*idx*/, std::size_t numBatches, double /*loss*/) {
+            EXPECT_EQ(numBatches, 2U);
+            ++droppedBatches;
+        },
+        /*dropLast=*/true);
+    EXPECT_EQ(droppedBatches, 2U);
+    EXPECT_THROW((void)trainer.trainEpoch(dataset, 11, rng, {}, /*dropLast=*/true), std::invalid_argument);
+
     // Invalid epoch inputs throw instead of infinite-looping.
     EXPECT_THROW((void)trainer.trainEpoch(dataset, 0, rng), std::invalid_argument);
     std::vector<std::pair<VectorXd, VectorXd>> emptyData;

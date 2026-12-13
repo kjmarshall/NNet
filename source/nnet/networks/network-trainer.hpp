@@ -90,9 +90,11 @@ class NetworkTrainer {
 
     /// Trains one shuffled epoch over (input, target) pairs, packing each minibatch into
     /// contiguous Eigen matrices and returning the exact sample-weighted mean epoch loss.
+    /// When dropLast is true, drops any trailing partial batch (< batchSize) so layers like
+    /// BatchNorm1d never receive a singleton batch.
     template <RandomEngineLike Engine>
     NumericType trainEpoch(std::span<SamplePair const> dataset, std::size_t batchSize, Engine& rng,
-                           BatchCallback const& onBatch = {}) {
+                           BatchCallback const& onBatch = {}, bool dropLast = false) {
         if (dataset.empty()) {
             throw std::invalid_argument("NetworkTrainer::trainEpoch requires a non-empty dataset");
         }
@@ -101,7 +103,12 @@ class NetworkTrainer {
         }
 
         const std::size_t numSamples = dataset.size();
-        const std::size_t numBatches = (numSamples + batchSize - 1) / batchSize;
+        if (dropLast && numSamples < batchSize) {
+            throw std::invalid_argument(
+                "NetworkTrainer::trainEpoch with dropLast requires dataset.size() >= batchSize");
+        }
+        const std::size_t numBatches = dropLast ? (numSamples / batchSize) : ((numSamples + batchSize - 1) / batchSize);
+        const std::size_t processedSamples = dropLast ? (numBatches * batchSize) : numSamples;
 
         std::vector<std::size_t> indices(numSamples);
         std::iota(indices.begin(), indices.end(), std::size_t{0});
@@ -137,7 +144,7 @@ class NetworkTrainer {
             }
         }
 
-        return totalWeightedLoss / static_cast<NumericType>(numSamples);
+        return totalWeightedLoss / static_cast<NumericType>(processedSamples);
     }
 
   private:

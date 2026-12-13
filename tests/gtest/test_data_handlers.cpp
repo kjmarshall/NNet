@@ -1,12 +1,29 @@
 #include "data-handlers/data-handlers.hpp"
+#include "data-handlers/dataset-split.hpp"
+#include "data-handlers/standard-scaler.hpp"
+#include "evaluation/metrics.hpp"
+#include "initializers/weight-initializer.hpp"
+#include "layers/activation-layer.hpp"
+#include "layers/dropout-layer.hpp"
+#include "layers/fully-connected-layer.hpp"
+#include "layers/normalization-layer.hpp"
+#include "loss/loss-function.hpp"
+#include "networks/network-trainer.hpp"
+#include "networks/neural-network.hpp"
+#include "optimizers/lr-scheduler.hpp"
+#include "optimizers/optimizers.hpp"
 #include "utils/numeric-traits.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <gtest/gtest.h>
+#include <limits>
+#include <random>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -77,6 +94,150 @@ TEST(DataHandlers, RegressionLoadsTrainAndTestSplitsAndRejectsMalformedRows) {
     }
     EXPECT_THROW(handler.loadData(trailingFile.path().string(), "", ','), std::runtime_error);
     EXPECT_EQ(handler.trainingData().size(), 2U);
+
+    // Headered CSV with CRLF line endings loads cleanly when skipHeader = true.
+    TempFileGuard headerFile("nnet_test_reg_header.csv");
+    {
+        std::ofstream ofs(headerFile.path(), std::ios::binary);
+        ofs << "feat_a,feat_b,target\r\n";
+        ofs << "10.0,20.0,30.0\r\n";
+        ofs << "40.0,50.0,60.0\r\n";
+    }
+    handler.loadData(headerFile.path().string(), "", ',', /*skipHeader=*/true);
+    ASSERT_EQ(handler.trainingData().size(), 2U);
+    EXPECT_DOUBLE_EQ(handler.trainingData()[0].first(0), 10.0);
+    EXPECT_DOUBLE_EQ(handler.trainingData()[1].second(0), 60.0);
+
+    // NaN / Inf tokens must be rejected without clobbering existing data.
+    TempFileGuard nanFile("nnet_test_reg_nan.csv");
+    {
+        std::ofstream ofs(nanFile.path());
+        ofs << "1.0, NaN, 3.0\n";
+    }
+    EXPECT_THROW(handler.loadData(nanFile.path().string(), "", ','), std::runtime_error);
+    EXPECT_EQ(handler.trainingData().size(), 2U);
+}
+
+TEST(DataHandlers, StandardScalerFitTransformInverseConstantAndJsonRoundTrip) {
+    using MatrixXd = Traits::MatrixXType;
+    using VectorXd = Traits::VectorXType;
+
+    // 3 features x 4 samples: row 0 varies across 1e3 scale, row 1 is constant (zero variance), row 2 small scale.
+    MatrixXd train(3, 4);
+    train << 1000.0, 2000.0, 3000.0, 4000.0, // mean=2500, std=sqrt(1.25e6)
+        7.5, 7.5, 7.5, 7.5,                  // constant -> scale=1.0
+        -0.02, 0.0, 0.02, 0.04;              // mean=0.01
+
+    nnet::StandardScaler<Traits> scaler;
+    EXPECT_FALSE(scaler.isFitted());
+    EXPECT_THROW((void)scaler.transform(train), std::logic_error);
+
+    const MatrixXd scaled = scaler.fitTransform(train);
+    EXPECT_TRUE(scaler.isFitted());
+    EXPECT_EQ(scaler.numFeatures(), 3U);
+
+    // Non-constant features have mean 0 and unit population std; constant feature maps to 0.
+    EXPECT_NEAR(scaled.row(0).mean(), 0.0, 1e-12);
+    EXPECT_NEAR(std::sqrt(scaled.row(0).array().square().mean()), 1.0, 1e-12);
+    EXPECT_TRUE(scaled.row(1).isZero(1e-12));
+    EXPECT_DOUBLE_EQ(scaler.scale()(1), 1.0);
+    EXPECT_NEAR(scaled.row(2).mean(), 0.0, 1e-12);
+    EXPECT_NEAR(std::sqrt(scaled.row(2).array().square().mean()), 1.0, 1e-12);
+
+    // Inverse transform recovers original values exactly (both matrix and single-vector overloads).
+    EXPECT_LT((scaler.inverseTransform(scaled) - train).cwiseAbs().maxCoeff(), 1e-11);
+    const VectorXd singleVec = train.col(2);
+    const VectorXd singleScaled = scaler.transform(singleVec);
+    EXPECT_LT((scaler.inverseTransform(singleScaled) - singleVec).cwiseAbs().maxCoeff(), 1e-11);
+
+    // Dataset pair helpers preserve target/input separation cleanly.
+    std::vector<std::pair<VectorXd, VectorXd>> pairs;
+    for (Eigen::Index c = 0; c < train.cols(); ++c) {
+        VectorXd y(1);
+        y << static_cast<double>(c * 10);
+        pairs.emplace_back(train.col(c), y);
+    }
+    nnet::StandardScaler<Traits> inScaler;
+    nnet::StandardScaler<Traits> targetScaler;
+    inScaler.fitInputs(pairs);
+    targetScaler.fitTargets(pairs);
+    const auto scaledPairs = targetScaler.transformTargets(inScaler.transformInputs(pairs));
+    ASSERT_EQ(scaledPairs.size(), 4U);
+    EXPECT_LT((scaledPairs[0].first - scaled.col(0)).cwiseAbs().maxCoeff(), 1e-12);
+    EXPECT_NEAR(scaledPairs[0].second(0), -1.3416407864998738, 1e-12);
+
+    // JSON round-trip and validation errors.
+    const auto json = scaler.toJson();
+    const auto reloaded = nnet::StandardScaler<Traits>::fromJson(json);
+    EXPECT_EQ(scaler, reloaded);
+    EXPECT_EQ(scaler.transform(train), reloaded.transform(train));
+
+    EXPECT_THROW((nnet::StandardScaler<Traits>(0.0)), std::invalid_argument);
+    EXPECT_THROW((void)scaler.transform(MatrixXd::Ones(2, 4)), std::invalid_argument);
+    MatrixXd withNan = train;
+    withNan(0, 0) = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW(scaler.fit(withNan), std::invalid_argument);
+    auto badJson = json;
+    badJson["scale"][0] = -1.0;
+    EXPECT_THROW((void)nnet::StandardScaler<Traits>::fromJson(badJson), std::invalid_argument);
+}
+
+TEST(DataHandlers, BinaryClassificationEndToEndWithStandardScalerAndBCE) {
+    using MatrixXd = Traits::MatrixXType;
+    using VectorXd = Traits::VectorXType;
+
+    // Multi-scale non-linear concentric-ellipse binary classification (features differ by 1000x scale).
+    std::mt19937 rng(42U);
+    std::uniform_real_distribution<double> dist(-1.5, 1.5);
+    std::vector<std::pair<VectorXd, VectorXd>> dataset;
+    dataset.reserve(300);
+    for (int i = 0; i < 300; ++i) {
+        const double u = dist(rng);
+        const double v = dist(rng);
+        VectorXd x(2);
+        x << (1000.0 * u) + 5000.0, (0.001 * v) - 0.5;
+        VectorXd y(1);
+        y << ((u * u + v * v < 1.0) ? 1.0 : 0.0);
+        dataset.emplace_back(x, y);
+    }
+
+    const auto split = nnet::trainValidationSplit(dataset, 0.2, rng);
+    nnet::StandardScaler<Traits> scaler;
+    scaler.fitInputs(split.train);
+    const auto trainScaled = scaler.transformInputs(split.train);
+    const auto valScaled = scaler.transformInputs(split.validation);
+    const auto [valX, valY] = nnet::packDataset(valScaled);
+
+    nnet::NeuralNetwork<Traits> net;
+    net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(2, 24, nnet::LayerType::INPUT);
+    net.emplaceLayer<nnet::LayerNormLayer<Traits>>(24);
+    net.emplaceLayer<nnet::ActivationLayer<Traits, nnet::SiLUActivation>>(24);
+    net.emplaceLayer<nnet::DropoutLayer<Traits>>(24, 0.1, 42ULL);
+    net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(24, 16, nnet::LayerType::HIDDEN);
+    net.emplaceLayer<nnet::ActivationLayer<Traits, nnet::SiLUActivation>>(16);
+    net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(16, 1, nnet::LayerType::OUTPUT);
+    net.emplaceLayer<nnet::ActivationLayer<Traits, nnet::LogisticActivation>>(1);
+
+    nnet::HeInitializer<Traits> init(42ULL);
+    net.initialize(init);
+
+    nnet::AdamOptimizer<Traits> opt(0.01, 0.9, 0.999, 1e-8, 1e-4);
+    constexpr std::size_t epochs = 60;
+    nnet::CosineAnnealingLR<Traits> sched(opt, epochs, 1e-4);
+    nnet::NetworkTrainer<Traits, nnet::BinaryCrossEntropyLoss> trainer(net, opt);
+
+    for (std::size_t epoch = 0; epoch < epochs; ++epoch) {
+        (void)trainer.trainEpoch(trainScaled, 32, rng);
+        (void)sched.step();
+    }
+
+    const MatrixXd valPred = net.predict(valX);
+    const double valAcc = nnet::accuracy(valPred, valY);
+    const auto cm = nnet::confusionMatrix(valPred, valY);
+    EXPECT_GT(valAcc, 0.90) << "Binary val accuracy = " << valAcc << "\nConfusion:\n" << cm;
+    EXPECT_EQ(cm.rows(), 2);
+    EXPECT_EQ(cm.cols(), 2);
+    EXPECT_EQ(cm.sum(), valScaled.size());
 }
 
 TEST(DataHandlers, MNISTParsesBigEndianIDXAndNormalizesPixels) {

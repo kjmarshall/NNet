@@ -6,6 +6,7 @@
 #include "utils/utility-functions.hpp"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -38,12 +39,17 @@ class RegressionDataHandler final
 
     void loadData(std::string const& trainingDataPath, std::string const& testingDataPath = "",
                   char delimiter = ' ') override {
+        loadData(trainingDataPath, testingDataPath, delimiter, /*skipHeader=*/false);
+    }
+
+    void loadData(std::string const& trainingDataPath, std::string const& testingDataPath, char delimiter,
+                  bool skipHeader) {
         VectorDataPairType parsedTrain;
-        loadDataFile(trainingDataPath, delimiter, parsedTrain);
+        loadDataFile(trainingDataPath, delimiter, skipHeader, parsedTrain);
 
         VectorDataPairType parsedTest;
         if (!testingDataPath.empty()) {
-            loadDataFile(testingDataPath, delimiter, parsedTest);
+            loadDataFile(testingDataPath, delimiter, skipHeader, parsedTest);
         }
 
         this->trainingData().swap(parsedTrain);
@@ -57,13 +63,14 @@ class RegressionDataHandler final
                                                        std::string const& dataFilePath) {
         std::size_t consumed = 0;
         const double value = std::stod(token, &consumed);
-        if (consumed != token.size()) {
+        if (consumed != token.size() || !std::isfinite(value)) {
             throw std::runtime_error("Invalid numeric token '" + token + "' at line " + std::to_string(lineNumber) +
                                      " in " + dataFilePath);
         }
         return static_cast<NumericType>(value);
     }
-    void loadDataFile(std::string const& dataFilePath, char delimiter, VectorDataPairType& dataVec) const {
+    void loadDataFile(std::string const& dataFilePath, char delimiter, bool skipHeader,
+                      VectorDataPairType& dataVec) const {
         std::ifstream ifs(dataFilePath);
         if (!ifs.is_open()) {
             throw std::runtime_error("Unable to open regression data file: " + dataFilePath);
@@ -71,11 +78,16 @@ class RegressionDataHandler final
 
         std::string line;
         std::size_t lineNumber = 0;
+        bool headerSkipped = !skipHeader;
         const std::size_t expectedCols = mInputDim + mTargetDim;
         while (std::getline(ifs, line)) {
             ++lineNumber;
             const std::string trimmed = utils::trim(line);
             if (trimmed.empty() || trimmed.front() == '#') {
+                continue;
+            }
+            if (!headerSkipped) {
+                headerSkipped = true;
                 continue;
             }
 
