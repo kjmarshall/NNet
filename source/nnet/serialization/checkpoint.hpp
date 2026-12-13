@@ -2,6 +2,7 @@
 
 #include "networks/neural-network.hpp"
 #include "optimizers/base-optimizer.hpp"
+#include "serialization/layer-factory.hpp"
 #include "serialization/safetensors.hpp"
 #include "utils/concepts.hpp"
 #include "utils/numeric-traits.hpp"
@@ -11,30 +12,98 @@
 #include <nlohmann/json.hpp>
 #include <stdexcept>
 #include <string>
+#include <utility>
+#include <vector>
 
 namespace nnet {
 
 namespace details {
 
 constexpr char const* META_FORMAT_VERSION = "nnet.format_version";
+constexpr char const* SUPPORTED_FORMAT_VERSION = "1";
 constexpr char const* META_DTYPE = "nnet.dtype";
 constexpr char const* META_ARCHITECTURE = "nnet.architecture";
 constexpr char const* META_OPTIMIZER = "nnet.optimizer";
 constexpr char const* OPT_PREFIX = "opt.";
 
+inline void validateFormatVersion(safetensors::SafetensorsFile const& file) {
+    auto const verIt = file.metadata.find(META_FORMAT_VERSION);
+    if (verIt != file.metadata.end() && verIt->second != SUPPORTED_FORMAT_VERSION) {
+        throw std::runtime_error("Unsupported checkpoint format version: " + verIt->second);
+    }
+}
+
 template <NumericTraitsLike NumericTraitsType>
-void applyModelTensors(NeuralNetwork<NumericTraitsType>& network, safetensors::SafetensorsFile const& file,
-                       std::string const& prefix = "") {
+[[nodiscard]] std::vector<typename NumericTraitsType::MatrixXType>
+unpackModelTensors(NeuralNetwork<NumericTraitsType> const& network, safetensors::SafetensorsFile const& file,
+                   std::string const& prefix = "") {
     using NumericType = typename NumericTraitsType::NumericType;
-    for (auto& param : network.namedParameters()) {
+    using MatrixXType = typename NumericTraitsType::MatrixXType;
+
+    const auto params = network.namedConstParameters();
+    std::vector<MatrixXType> unpacked;
+    unpacked.reserve(params.size());
+    for (auto const& param : params) {
         const std::string key = prefix + param.name;
         auto const it = file.tensors.find(key);
         if (it == file.tensors.end()) {
             throw std::runtime_error("Checkpoint missing required model parameter tensor: " + key);
         }
-        auto mat = safetensors::unpackMatrix<NumericType>(it->second, param.value.rows(), param.value.cols());
-        param.value = mat;
+        unpacked.push_back(safetensors::unpackMatrix<NumericType>(it->second, param.value.rows(), param.value.cols()));
     }
+    return unpacked;
+}
+
+template <NumericTraitsLike NumericTraitsType>
+void commitModelTensors(NeuralNetwork<NumericTraitsType>& network,
+                        std::vector<typename NumericTraitsType::MatrixXType> const& unpacked) {
+    auto params = network.namedParameters();
+    for (std::size_t i = 0; i < params.size(); ++i) {
+        params[i].value = unpacked[i];
+    }
+}
+
+template <NumericTraitsLike NumericTraitsType>
+[[nodiscard]] NeuralNetwork<NumericTraitsType> buildModelFromFile(safetensors::SafetensorsFile const& file,
+                                                                  LayerFactory<NumericTraitsType> const& factory) {
+    validateFormatVersion(file);
+    auto const archIt = file.metadata.find(META_ARCHITECTURE);
+    if (archIt == file.metadata.end()) {
+        throw std::runtime_error("Safetensors file does not contain '" + std::string(META_ARCHITECTURE) + "' metadata");
+    }
+    const auto archJson = nlohmann::json::parse(archIt->second);
+    auto network = factory.createNetwork(archJson);
+    const auto unpacked = unpackModelTensors(network, file);
+    commitModelTensors(network, unpacked);
+    return network;
+}
+
+template <NumericTraitsLike NumericTraitsType>
+void applyCheckpointFromFile(NeuralNetwork<NumericTraitsType>& network, BaseOptimizer<NumericTraitsType>& optimizer,
+                             safetensors::SafetensorsFile const& file) {
+    using NumericType = typename NumericTraitsType::NumericType;
+    validateFormatVersion(file);
+
+    // Stage 1: Validate and unpack all model weights and optimizer state before mutating anything.
+    const auto unpackedWeights = unpackModelTensors(network, file);
+
+    auto const optIt = file.metadata.find(META_OPTIMIZER);
+    if (optIt == file.metadata.end()) {
+        throw std::runtime_error("Checkpoint does not contain optimizer metadata");
+    }
+    const auto optMeta = nlohmann::json::parse(optIt->second);
+
+    typename BaseOptimizer<NumericTraitsType>::StateDict optState;
+    const std::string prefix(OPT_PREFIX);
+    for (auto const& [key, record] : file.tensors) {
+        if (key.starts_with(prefix)) {
+            optState.emplace(key.substr(prefix.size()), safetensors::unpackMatrix<NumericType>(record));
+        }
+    }
+
+    // Stage 2: Load optimizer first (strongly exception-safe), then commit model weights.
+    optimizer.loadStateDict(optState, optMeta);
+    commitModelTensors(network, unpackedWeights);
 }
 
 } // namespace details
@@ -49,7 +118,7 @@ void saveModel(NeuralNetwork<NumericTraitsType> const& network, std::filesystem:
     using NumericType = typename NumericTraitsType::NumericType;
     safetensors::SafetensorsFile file;
     file.metadata = std::move(extraMetadata);
-    file.metadata[details::META_FORMAT_VERSION] = "1";
+    file.metadata[details::META_FORMAT_VERSION] = details::SUPPORTED_FORMAT_VERSION;
     file.metadata[details::META_DTYPE] = std::string(safetensors::dtypeToString(safetensors::dtypeOf<NumericType>()));
     file.metadata[details::META_ARCHITECTURE] = network.architectureConfig().dump();
 
@@ -61,12 +130,15 @@ void saveModel(NeuralNetwork<NumericTraitsType> const& network, std::filesystem:
 
 /**
  * Loads model weights from a Safetensors file into an existing network with matching topology.
+ * Strongly exception-safe: leaves network untouched if any tensor is missing or mismatched.
  */
 template <NumericTraitsLike NumericTraitsType>
 std::map<std::string, std::string> loadModelWeights(NeuralNetwork<NumericTraitsType>& network,
                                                     std::filesystem::path const& path) {
     const auto file = safetensors::readSafetensors(path);
-    details::applyModelTensors(network, file);
+    details::validateFormatVersion(file);
+    const auto unpacked = details::unpackModelTensors(network, file);
+    details::commitModelTensors(network, unpacked);
     return file.metadata;
 }
 
@@ -76,17 +148,9 @@ std::map<std::string, std::string> loadModelWeights(NeuralNetwork<NumericTraitsT
 template <NumericTraitsLike NumericTraitsType = DoubleTraits>
 [[nodiscard]] NeuralNetwork<NumericTraitsType>
 loadModel(std::filesystem::path const& path,
-          typename NeuralNetwork<NumericTraitsType>::CustomLayerFactory const& customFactory = {}) {
+          LayerFactory<NumericTraitsType> const& factory = LayerFactory<NumericTraitsType>::makeDefault()) {
     const auto file = safetensors::readSafetensors(path);
-    auto const archIt = file.metadata.find(details::META_ARCHITECTURE);
-    if (archIt == file.metadata.end()) {
-        throw std::runtime_error("Safetensors file does not contain '" + std::string(details::META_ARCHITECTURE) +
-                                 "' metadata");
-    }
-    const auto archJson = nlohmann::json::parse(archIt->second);
-    auto network = NeuralNetwork<NumericTraitsType>::fromArchitectureConfig(archJson, customFactory);
-    details::applyModelTensors(network, file);
-    return network;
+    return details::buildModelFromFile(file, factory);
 }
 
 /**
@@ -99,7 +163,7 @@ void saveCheckpoint(NeuralNetwork<NumericTraitsType> const& network, BaseOptimiz
     using NumericType = typename NumericTraitsType::NumericType;
     safetensors::SafetensorsFile file;
     file.metadata = std::move(extraMetadata);
-    file.metadata[details::META_FORMAT_VERSION] = "1";
+    file.metadata[details::META_FORMAT_VERSION] = details::SUPPORTED_FORMAT_VERSION;
     file.metadata[details::META_DTYPE] = std::string(safetensors::dtypeToString(safetensors::dtypeOf<NumericType>()));
     file.metadata[details::META_ARCHITECTURE] = network.architectureConfig().dump();
     file.metadata[details::META_OPTIMIZER] = optimizer.metadata().dump();
@@ -118,42 +182,29 @@ void saveCheckpoint(NeuralNetwork<NumericTraitsType> const& network, BaseOptimiz
 
 /**
  * Restores model weights and optimizer state from a training checkpoint into an existing
- * network and optimizer. Returns the stored metadata map (e.g. epoch, loss, custom tags).
+ * network and optimizer. Strongly exception-safe: leaves both network and optimizer
+ * untouched if validation or unpacking fails.
  */
 template <NumericTraitsLike NumericTraitsType>
 std::map<std::string, std::string> loadCheckpoint(NeuralNetwork<NumericTraitsType>& network,
                                                   BaseOptimizer<NumericTraitsType>& optimizer,
                                                   std::filesystem::path const& path) {
-    using NumericType = typename NumericTraitsType::NumericType;
     const auto file = safetensors::readSafetensors(path);
-    details::applyModelTensors(network, file);
-
-    auto const optIt = file.metadata.find(details::META_OPTIMIZER);
-    if (optIt == file.metadata.end()) {
-        throw std::runtime_error("Checkpoint does not contain optimizer metadata");
-    }
-    const auto optMeta = nlohmann::json::parse(optIt->second);
-
-    typename BaseOptimizer<NumericTraitsType>::StateDict optState;
-    const std::string prefix(details::OPT_PREFIX);
-    for (auto const& [key, record] : file.tensors) {
-        if (key.starts_with(prefix)) {
-            optState.emplace(key.substr(prefix.size()), safetensors::unpackMatrix<NumericType>(record));
-        }
-    }
-    optimizer.loadStateDict(optState, optMeta);
+    details::applyCheckpointFromFile(network, optimizer, file);
     return file.metadata;
 }
 
 /**
- * Reconstructs a NeuralNetwork from a training checkpoint and restores optimizer state.
+ * Reconstructs a NeuralNetwork from a training checkpoint and restores optimizer state
+ * in a single file read.
  */
 template <NumericTraitsLike NumericTraitsType = DoubleTraits>
 [[nodiscard]] NeuralNetwork<NumericTraitsType>
 loadCheckpointModel(std::filesystem::path const& path, BaseOptimizer<NumericTraitsType>& optimizer,
-                    typename NeuralNetwork<NumericTraitsType>::CustomLayerFactory const& customFactory = {}) {
-    auto network = loadModel<NumericTraitsType>(path, customFactory);
-    (void)loadCheckpoint(network, optimizer, path);
+                    LayerFactory<NumericTraitsType> const& factory = LayerFactory<NumericTraitsType>::makeDefault()) {
+    const auto file = safetensors::readSafetensors(path);
+    auto network = details::buildModelFromFile(file, factory);
+    details::applyCheckpointFromFile(network, optimizer, file);
     return network;
 }
 

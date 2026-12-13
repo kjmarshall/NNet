@@ -28,7 +28,7 @@ template <NumericTraitsLike NumericTraitsType> class BaseInitializer {
         : mRandUniformDist(NumericType{0}, NumericType{1}), mRandNormalDist(NumericType{0}, NumericType{1}) {
         std::random_device rdev;
         std::array<std::seed_seq::result_type, RandomEngineType::state_size> data{};
-        std::generate(data.begin(), data.end(), std::ref(rdev));
+        std::ranges::generate(data, std::ref(rdev));
         std::seed_seq seedSeq(data.begin(), data.end());
         mRandGen.seed(seedSeq);
     }
@@ -67,7 +67,9 @@ template <NumericTraitsLike NumericTraitsType> class BaseInitializer {
 
     [[nodiscard]] NumericType randNormal() { return mRandNormalDist(mRandGen); }
 
-    [[nodiscard]] NumericType randNormal(NumericType mean, NumericType stdDev) { return stdDev * randNormal() + mean; }
+    [[nodiscard]] NumericType randNormal(NumericType mean, NumericType stdDev) {
+        return (stdDev * randNormal()) + mean;
+    }
 
     virtual void initWeightMat(MatrixXType& weightMat, std::size_t fanIn, std::size_t fanOut) = 0;
 

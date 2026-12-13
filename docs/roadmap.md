@@ -9,7 +9,7 @@ This document records planned feature additions (Phase 4) and longer-term archit
 - Reproducible Nix flake (`flake.nix`, `package.nix`, Clang 21, `treefmt-nix`, `ctest` in `doCheck`) and target-based CMake (`>= 3.20`, C++20, Eigen 3.4, `nlohmann/json`, GoogleTest, zero Boost dependency).
 - C++20 concepts (`FloatingScalar`, `NumericTraitsLike`, `ActivationPolicy`, `LossPolicy`, `WeightInitializer`, `RandomEngineLike`).
 - Column-batched `(features x batch_size)` `BaseLayer`, separate weight & bias `FullyConnectedLayer`, 11 activations (including trainable `PReLU` and exact `GELU`), 4 losses, deterministic Glorot/He/Gauss initializers, 7 optimizers (including Adam/AdamW and exception-safe RAII Nesterov), incremental online + epoch `NetworkTrainer`, and Safetensors model + stateful optimizer checkpoints.
-- 35-test GoogleTest suite covering central finite-difference gradient checks across all activations, losses, and multi-layer networks, statistical initializer checks, exact optimizer steps, convergence, and bitwise-identical checkpoint resumption.
+- 38-test GoogleTest suite covering central finite-difference gradient checks across all activations, losses, and multi-layer networks, statistical initializer checks, exact optimizer steps, strong exception safety, convergence, and bitwise-identical checkpoint resumption.
 
 ---
 

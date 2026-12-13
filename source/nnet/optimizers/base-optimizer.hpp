@@ -4,6 +4,7 @@
 #include "utils/concepts.hpp"
 #include "utils/numeric-traits.hpp"
 
+#include <cmath>
 #include <cstdint>
 #include <nlohmann/json.hpp>
 #include <stdexcept>
@@ -12,11 +13,33 @@
 
 namespace nnet {
 
+namespace details {
+
+template <FloatingScalar T> void validatePositiveFinite(T value, char const* name) {
+    if (!std::isfinite(value) || value <= T{0}) {
+        throw std::invalid_argument(std::string(name) + " must be finite and positive");
+    }
+}
+
+template <FloatingScalar T> void validateNonNegativeFinite(T value, char const* name) {
+    if (!std::isfinite(value) || value < T{0}) {
+        throw std::invalid_argument(std::string(name) + " must be finite and non-negative");
+    }
+}
+
+template <FloatingScalar T> void validateUnitInterval(T value, char const* name) {
+    if (!std::isfinite(value) || value < T{0} || value >= T{1}) {
+        throw std::invalid_argument(std::string(name) + " must be in [0, 1)");
+    }
+}
+
+} // namespace details
+
 /**
  * Polymorphic optimizer interface decoupled from layer ownership.
- * Parameters are queried on each step via NeuralNetwork::namedParameters(),
- * eliminating stale layer-pointer bugs and enabling clean state-dict checkpointing
- * for resumable and online training.
+ * Owns common step count and learning-rate contract (so schedulers operate
+ * polymorphically on BaseOptimizer&) and queries parameters on each step via
+ * NeuralNetwork::namedParameters().
  */
 template <NumericTraitsLike NumericTraitsType = DoubleTraits> class BaseOptimizer {
   public:
@@ -47,8 +70,8 @@ template <NumericTraitsLike NumericTraitsType = DoubleTraits> class BaseOptimize
             if (mActive && mOptimizer != nullptr && mNetwork != nullptr) {
                 try {
                     mOptimizer->revertInterimUpdate(*mNetwork);
-                } catch (...) {
-                    // Never propagate exceptions from destructors.
+                } catch (...) { // NOLINT(bugprone-empty-catch)
+                    // Destructors must never propagate exceptions.
                 }
             }
         }
@@ -66,7 +89,10 @@ template <NumericTraitsLike NumericTraitsType = DoubleTraits> class BaseOptimize
         bool mActive{true};
     };
 
-    BaseOptimizer() = default;
+    explicit BaseOptimizer(NumericType learningRate = NumericType{0.01}) : mLearningRate(learningRate) {
+        details::validatePositiveFinite(mLearningRate, "learningRate");
+    }
+
     BaseOptimizer(BaseOptimizer const&) = delete;
     BaseOptimizer(BaseOptimizer&&) noexcept = default;
     BaseOptimizer& operator=(BaseOptimizer const&) = delete;
@@ -74,6 +100,12 @@ template <NumericTraitsLike NumericTraitsType = DoubleTraits> class BaseOptimize
     virtual ~BaseOptimizer() = default;
 
     [[nodiscard]] virtual std::string typeName() const = 0;
+
+    [[nodiscard]] NumericType learningRate() const noexcept { return mLearningRate; }
+    virtual void setLearningRate(NumericType lr) {
+        details::validatePositiveFinite(lr, "learningRate");
+        mLearningRate = lr;
+    }
 
     [[nodiscard]] std::uint64_t stepCount() const noexcept { return mStep; }
 
@@ -92,28 +124,35 @@ template <NumericTraitsLike NumericTraitsType = DoubleTraits> class BaseOptimize
     /// Export optimizer internal buffers for training checkpoints.
     [[nodiscard]] virtual StateDict stateDict() const { return {}; }
 
-    /// Export optimizer type, hyperparameters, and step count.
+    /// Export optimizer type, learning rate, hyperparameters, and step count.
     [[nodiscard]] virtual nlohmann::json metadata() const {
         return nlohmann::json{
             {"type", typeName()},
             {"step", mStep},
+            {"learning_rate", mLearningRate},
         };
     }
 
-    /// Restore optimizer internal buffers and step count from a checkpoint.
+    /// Restore optimizer internal buffers and step count with strong exception safety.
     virtual void loadStateDict(StateDict const& /*state*/, nlohmann::json const& meta) {
-        validateMetadataType(meta);
-        mStep = meta.value("step", std::uint64_t{0});
+        auto [newStep, newLr] = parseBaseMetadata(meta);
+        mStep = newStep;
+        mLearningRate = newLr;
     }
 
   protected:
     void incrementStep() noexcept { ++mStep; }
     void setStepCount(std::uint64_t step) noexcept { mStep = step; }
+    void setLearningRateUnchecked(NumericType lr) noexcept { mLearningRate = lr; }
 
-    void validateMetadataType(nlohmann::json const& meta) const {
-        if (!meta.contains("type") || meta.at("type").get<std::string>() != typeName()) {
+    [[nodiscard]] std::pair<std::uint64_t, NumericType> parseBaseMetadata(nlohmann::json const& meta) const {
+        if (!meta.is_object() || !meta.contains("type") || meta.at("type").get<std::string>() != typeName()) {
             throw std::invalid_argument("Optimizer checkpoint type mismatch: expected " + typeName());
         }
+        const auto newStep = meta.value("step", std::uint64_t{0});
+        const auto newLr = meta.contains("learning_rate") ? meta.at("learning_rate").get<NumericType>() : mLearningRate;
+        details::validatePositiveFinite(newLr, "learningRate");
+        return {newStep, newLr};
     }
 
     static MatrixXType& getOrZeroBuffer(StateDict& buffers, std::string const& key, Eigen::Index rows,
@@ -126,6 +165,7 @@ template <NumericTraitsLike NumericTraitsType = DoubleTraits> class BaseOptimize
     }
 
   private:
+    NumericType mLearningRate;
     std::uint64_t mStep{0};
 };
 

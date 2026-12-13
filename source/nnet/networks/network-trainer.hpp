@@ -10,6 +10,7 @@
 #include <cstddef>
 #include <functional>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -38,7 +39,9 @@ class NetworkTrainer {
         : mNetwork(network), mOptimizer(optimizer), mLossFn(std::move(lossFun)) {}
 
     NetworkTrainer(NetworkTrainer const&) = delete;
+    NetworkTrainer(NetworkTrainer&&) = delete;
     NetworkTrainer& operator=(NetworkTrainer const&) = delete;
+    NetworkTrainer& operator=(NetworkTrainer&&) = delete;
     ~NetworkTrainer() = default;
 
     [[nodiscard]] NetworkType& network() noexcept { return mNetwork; }
@@ -79,7 +82,7 @@ class NetworkTrainer {
     /// Trains one shuffled epoch over (input, target) pairs, packing each minibatch into
     /// contiguous Eigen matrices and returning the exact sample-weighted mean epoch loss.
     template <RandomEngineLike Engine>
-    NumericType trainEpoch(std::vector<SamplePair> const& dataset, std::size_t batchSize, Engine& rng,
+    NumericType trainEpoch(std::span<SamplePair const> dataset, std::size_t batchSize, Engine& rng,
                            BatchCallback const& onBatch = {}) {
         if (dataset.empty()) {
             throw std::invalid_argument("NetworkTrainer::trainEpoch requires a non-empty dataset");
@@ -97,6 +100,9 @@ class NetworkTrainer {
 
         const Eigen::Index inputDim = dataset.front().first.size();
         const Eigen::Index targetDim = dataset.front().second.size();
+        if (inputDim == 0 || targetDim == 0) {
+            throw std::invalid_argument("NetworkTrainer::trainEpoch requires non-empty sample vectors");
+        }
 
         NumericType totalWeightedLoss{0};
         for (std::size_t batchIdx = 0; batchIdx < numBatches; ++batchIdx) {

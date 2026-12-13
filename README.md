@@ -195,7 +195,7 @@ double epochLoss = trainer.trainEpoch(dataset, /*batchSize=*/32, rng);
 
 ## Checkpointing & Safetensors Interoperability
 
-NNet replaces Boost.Serialization with a spec-compliant **Safetensors** implementation ([source/nnet/serialization/safetensors.hpp](./source/nnet/serialization/safetensors.hpp), [source/nnet/serialization/checkpoint.hpp](./source/nnet/serialization/checkpoint.hpp)) storing an 8-byte little-endian header length, UTF-8 JSON tensor index + `__metadata__`, and contiguous row-major IEEE-754 little-endian tensor bytes (`F32` or `F64`).
+NNet replaces Boost.Serialization with a spec-compliant **Safetensors** implementation ([source/nnet/serialization/safetensors.hpp](./source/nnet/serialization/safetensors.hpp), [source/nnet/serialization/checkpoint.hpp](./source/nnet/serialization/checkpoint.hpp)) and an extensible `LayerFactory` ([source/nnet/serialization/layer-factory.hpp](./source/nnet/serialization/layer-factory.hpp)) storing an 8-byte little-endian header length, UTF-8 JSON tensor index + `__metadata__`, and contiguous row-major IEEE-754 little-endian tensor bytes (`F32` or `F64`).
 
 1. **Inference Model Checkpoints** (declarative architecture + named weights/biases/activation params):
    ```cpp
@@ -224,7 +224,7 @@ NNet replaces Boost.Serialization with a spec-compliant **Safetensors** implemen
 
 ## Testing & Numerical Verification
 
-The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 35 tests via `ctest` and `nix flake check`:
+The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 38 tests via `ctest` and `nix flake check`:
 
 - [test_activations.cpp](./tests/gtest/test_activations.cpp) — central finite-difference VJP checks for all 11 activations, `PReLU` $\partial L / \partial \alpha$ gradient check, and extreme-value overflow stability.
 - [test_losses.cpp](./tests/gtest/test_losses.cpp) — finite-difference gradient checks and boundary-clamping safety for all 4 loss functions.

@@ -60,13 +60,23 @@ TEST(DataHandlers, RegressionLoadsTrainAndTestSplitsAndRejectsMalformedRows) {
     EXPECT_DOUBLE_EQ(handler.trainingData()[0].second(0), 3.5);
     EXPECT_DOUBLE_EQ(handler.testingData()[0].second(0), 2.0);
 
-    // Malformed row with missing column must throw.
+    // Malformed row with missing column must throw without clobbering previously loaded data.
     TempFileGuard badFile("nnet_test_reg_bad.csv");
     {
         std::ofstream ofs(badFile.path());
         ofs << "1.0, 2.0\n";
     }
     EXPECT_THROW(handler.loadData(badFile.path().string(), "", ','), std::runtime_error);
+    EXPECT_EQ(handler.trainingData().size(), 2U);
+
+    // Trailing garbage in numeric token must be rejected strictly.
+    TempFileGuard trailingFile("nnet_test_reg_trailing.csv");
+    {
+        std::ofstream ofs(trailingFile.path());
+        ofs << "1.0abc, 2.0, 3.0\n";
+    }
+    EXPECT_THROW(handler.loadData(trailingFile.path().string(), "", ','), std::runtime_error);
+    EXPECT_EQ(handler.trainingData().size(), 2U);
 }
 
 TEST(DataHandlers, MNISTParsesBigEndianIDXAndNormalizesPixels) {

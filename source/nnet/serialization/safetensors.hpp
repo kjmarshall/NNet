@@ -2,6 +2,7 @@
 
 #include "utils/concepts.hpp"
 
+#include <array>
 #include <bit>
 #include <cstddef>
 #include <cstdint>
@@ -61,10 +62,10 @@ template <FloatingScalar T> void writeLittleEndianScalar(std::byte* dst, T value
     if constexpr (std::endian::native == std::endian::little) {
         std::memcpy(dst, &value, sizeof(T));
     } else {
-        std::byte raw[sizeof(T)];
-        std::memcpy(raw, &value, sizeof(T));
+        std::array<std::byte, sizeof(T)> raw{};
+        std::memcpy(raw.data(), &value, sizeof(T));
         for (std::size_t i = 0; i < sizeof(T); ++i) {
-            dst[i] = raw[sizeof(T) - 1 - i];
+            dst[i] = raw.at(sizeof(T) - 1 - i);
         }
     }
 }
@@ -74,11 +75,11 @@ template <FloatingScalar T> [[nodiscard]] T readLittleEndianScalar(std::byte con
     if constexpr (std::endian::native == std::endian::little) {
         std::memcpy(&value, src, sizeof(T));
     } else {
-        std::byte raw[sizeof(T)];
+        std::array<std::byte, sizeof(T)> raw{};
         for (std::size_t i = 0; i < sizeof(T); ++i) {
-            raw[i] = src[sizeof(T) - 1 - i];
+            raw.at(i) = src[sizeof(T) - 1 - i];
         }
-        std::memcpy(&value, raw, sizeof(T));
+        std::memcpy(&value, raw.data(), sizeof(T));
     }
     return value;
 }

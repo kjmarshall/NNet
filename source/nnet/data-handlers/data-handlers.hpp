@@ -5,6 +5,7 @@
 #include "utils/numeric-traits.hpp"
 #include "utils/utility-functions.hpp"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
@@ -37,15 +38,31 @@ class RegressionDataHandler final
 
     void loadData(std::string const& trainingDataPath, std::string const& testingDataPath = "",
                   char delimiter = ' ') override {
-        this->trainingData().clear();
-        loadDataFile(trainingDataPath, delimiter, this->trainingData());
+        VectorDataPairType parsedTrain;
+        loadDataFile(trainingDataPath, delimiter, parsedTrain);
+
+        VectorDataPairType parsedTest;
         if (!testingDataPath.empty()) {
-            this->testingData().clear();
-            loadDataFile(testingDataPath, delimiter, this->testingData());
+            loadDataFile(testingDataPath, delimiter, parsedTest);
+        }
+
+        this->trainingData().swap(parsedTrain);
+        if (!testingDataPath.empty()) {
+            this->testingData().swap(parsedTest);
         }
     }
 
   private:
+    [[nodiscard]] static NumericType parseStrictNumber(std::string const& token, std::size_t lineNumber,
+                                                       std::string const& dataFilePath) {
+        std::size_t consumed = 0;
+        const double value = std::stod(token, &consumed);
+        if (consumed != token.size()) {
+            throw std::runtime_error("Invalid numeric token '" + token + "' at line " + std::to_string(lineNumber) +
+                                     " in " + dataFilePath);
+        }
+        return static_cast<NumericType>(value);
+    }
     void loadDataFile(std::string const& dataFilePath, char delimiter, VectorDataPairType& dataVec) const {
         std::ifstream ifs(dataFilePath);
         if (!ifs.is_open()) {
@@ -77,11 +94,12 @@ class RegressionDataHandler final
 
             VectorXType input(static_cast<Eigen::Index>(mInputDim));
             for (std::size_t i = 0; i < mInputDim; ++i) {
-                input(static_cast<Eigen::Index>(i)) = static_cast<NumericType>(std::stod(tokens[i]));
+                input(static_cast<Eigen::Index>(i)) = parseStrictNumber(tokens[i], lineNumber, dataFilePath);
             }
             VectorXType target(static_cast<Eigen::Index>(mTargetDim));
             for (std::size_t i = 0; i < mTargetDim; ++i) {
-                target(static_cast<Eigen::Index>(i)) = static_cast<NumericType>(std::stod(tokens[mInputDim + i]));
+                target(static_cast<Eigen::Index>(i)) =
+                    parseStrictNumber(tokens[mInputDim + i], lineNumber, dataFilePath);
             }
             dataVec.emplace_back(std::move(input), std::move(target));
         }
@@ -173,6 +191,9 @@ class MNISTDataHandler final
 
     [[nodiscard]] static VectorTargetDataType readMNISTLabels(std::string const& fullPath,
                                                               std::size_t numClasses = 10) {
+        if (numClasses == 0) {
+            throw std::invalid_argument("readMNISTLabels requires numClasses > 0");
+        }
         std::ifstream file(fullPath, std::ios::binary);
         if (!file.is_open()) {
             throw std::runtime_error("Cannot open MNIST label file: " + fullPath);
@@ -205,9 +226,9 @@ class MNISTDataHandler final
 
   private:
     [[nodiscard]] static std::uint32_t readBigEndianU32(std::ifstream& file, std::string const& path) {
-        std::uint8_t bytes[4]{};
-        file.read(reinterpret_cast<char*>(bytes), 4);
-        if (!file || file.gcount() != 4) {
+        std::array<std::uint8_t, 4> bytes{};
+        file.read(reinterpret_cast<char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+        if (!file || file.gcount() != static_cast<std::streamsize>(bytes.size())) {
             throw std::runtime_error("Unexpected EOF while reading header of: " + path);
         }
         return (static_cast<std::uint32_t>(bytes[0]) << 24U) | (static_cast<std::uint32_t>(bytes[1]) << 16U) |

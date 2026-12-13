@@ -1,13 +1,10 @@
 #pragma once
 
-#include "layers/activation-layer.hpp"
 #include "layers/base-layer.hpp"
-#include "layers/fully-connected-layer.hpp"
 #include "utils/concepts.hpp"
 #include "utils/numeric-traits.hpp"
 
 #include <cstddef>
-#include <functional>
 #include <iostream>
 #include <memory>
 #include <nlohmann/json.hpp>
@@ -19,20 +16,18 @@
 namespace nnet {
 
 /**
- * Sequential feedforward neural network owning a stack of polymorphic layers.
- * Supports stateless batched/single-sample inference (predict), stateful
- * forward/backward training passes, uniform parameter iteration, and
- * declarative architecture serialization.
+ * Sequential feedforward neural network owning a stack of polymorphic BaseLayer
+ * instances. Depends strictly on the BaseLayer abstraction (DIP); concrete layer
+ * reconstruction from JSON lives in serialization/layer-factory.hpp.
  */
-template <NumericTraitsLike NumericTraitsType_ = DoubleTraits> class NeuralNetwork {
+template <NumericTraitsLike Traits = DoubleTraits> class NeuralNetwork {
   public:
-    using NumericTraitsType = NumericTraitsType_;
+    using NumericTraitsType = Traits;
     using NumericType = typename NumericTraitsType::NumericType;
     using VectorXType = typename NumericTraitsType::VectorXType;
     using MatrixXType = typename NumericTraitsType::MatrixXType;
     using BaseLayerType = BaseLayer<NumericTraitsType>;
     using BaseLayerPtrType = std::unique_ptr<BaseLayerType>;
-    using CustomLayerFactory = std::function<BaseLayerPtrType(nlohmann::json const&)>;
 
     NeuralNetwork() = default;
     NeuralNetwork(NeuralNetwork const&) = delete;
@@ -194,18 +189,6 @@ template <NumericTraitsLike NumericTraitsType_ = DoubleTraits> class NeuralNetwo
         return layers;
     }
 
-    [[nodiscard]] static NeuralNetwork fromArchitectureConfig(nlohmann::json const& layersJson,
-                                                              CustomLayerFactory const& customFactory = {}) {
-        if (!layersJson.is_array()) {
-            throw std::invalid_argument("Architecture config must be a JSON array of layers");
-        }
-        NeuralNetwork network;
-        for (auto const& layerCfg : layersJson) {
-            network.addLayer(createLayerFromConfig(layerCfg, customFactory));
-        }
-        return network;
-    }
-
     void printNetworkInfo(std::ostream& os = std::cout) const {
         for (std::size_t i = 0; i < mLayers.size(); ++i) {
             os << "--- Layer " << i << " ---\n";
@@ -226,69 +209,6 @@ template <NumericTraitsLike NumericTraitsType_ = DoubleTraits> class NeuralNetwo
     }
 
   private:
-    [[nodiscard]] static BaseLayerPtrType createLayerFromConfig(nlohmann::json const& cfg,
-                                                                CustomLayerFactory const& customFactory) {
-        const auto type = cfg.at("type").get<std::string>();
-        if (type == "fully_connected") {
-            const auto numIn = cfg.at("num_inputs").get<std::size_t>();
-            const auto numOut = cfg.at("num_outputs").get<std::size_t>();
-            const auto layerType = cfg.contains("layer_type")
-                                       ? layerTypeFromString(cfg.at("layer_type").get<std::string>())
-                                       : LayerType::HIDDEN;
-            return std::make_unique<FullyConnectedLayer<NumericTraitsType>>(numIn, numOut, layerType);
-        }
-        if (type == "activation") {
-            const auto actName = cfg.at("activation").get<std::string>();
-            const auto numFeatures = cfg.at("num_features").get<std::size_t>();
-            const auto params = cfg.contains("params") ? cfg.at("params") : nlohmann::json::object();
-
-            if (actName == "identity") {
-                return std::make_unique<ActivationLayer<NumericTraitsType, IdentityActivation>>(numFeatures);
-            }
-            if (actName == "logistic") {
-                return std::make_unique<ActivationLayer<NumericTraitsType, LogisticActivation>>(numFeatures);
-            }
-            if (actName == "tanh") {
-                return std::make_unique<ActivationLayer<NumericTraitsType, TanHActivation>>(numFeatures);
-            }
-            if (actName == "arctan") {
-                return std::make_unique<ActivationLayer<NumericTraitsType, ArcTanActivation>>(numFeatures);
-            }
-            if (actName == "relu") {
-                return std::make_unique<ActivationLayer<NumericTraitsType, ReLUActivation>>(numFeatures);
-            }
-            if (actName == "leaky_relu") {
-                const auto alpha = params.value("alpha", NumericType{0.01});
-                return std::make_unique<ActivationLayer<NumericTraitsType, LeakyReLUActivation>>(
-                    numFeatures, LeakyReLUActivation<NumericTraitsType>(alpha));
-            }
-            if (actName == "prelu") {
-                const auto alpha = params.value("alpha", NumericType{0.25});
-                return std::make_unique<ActivationLayer<NumericTraitsType, PReLUActivation>>(
-                    numFeatures, PReLUActivation<NumericTraitsType>(alpha));
-            }
-            if (actName == "elu") {
-                const auto alpha = params.value("alpha", NumericType{1.0});
-                return std::make_unique<ActivationLayer<NumericTraitsType, ELUActivation>>(
-                    numFeatures, ELUActivation<NumericTraitsType>(alpha));
-            }
-            if (actName == "gelu") {
-                return std::make_unique<ActivationLayer<NumericTraitsType, GELUActivation>>(numFeatures);
-            }
-            if (actName == "softmax") {
-                return std::make_unique<ActivationLayer<NumericTraitsType, SoftMaxActivation>>(numFeatures);
-            }
-            if (actName == "log_softmax") {
-                return std::make_unique<ActivationLayer<NumericTraitsType, LogSoftMaxActivation>>(numFeatures);
-            }
-            throw std::invalid_argument("Unsupported activation type in config: " + actName);
-        }
-        if (customFactory) {
-            return customFactory(cfg);
-        }
-        throw std::invalid_argument("Unsupported layer type in config: " + type);
-    }
-
     std::vector<BaseLayerPtrType> mLayers;
 };
 

@@ -179,12 +179,37 @@ TEST(Optimizers, AdamAndAdamWExactTwoSteps) {
 TEST(Optimizers, PolymorphicVirtualDestructorAndValidation) {
     std::unique_ptr<nnet::BaseOptimizer<Traits>> poly = std::make_unique<nnet::AdamOptimizer<Traits>>(0.01);
     EXPECT_EQ(poly->typeName(), "adam");
+    EXPECT_DOUBLE_EQ(poly->learningRate(), 0.01);
+    poly->setLearningRate(0.002);
+    EXPECT_DOUBLE_EQ(poly->learningRate(), 0.002);
+    EXPECT_THROW(poly->setLearningRate(0.0), std::invalid_argument);
     poly.reset();
 
     EXPECT_THROW((nnet::SGDOptimizer<Traits>(0.0)), std::invalid_argument);
     EXPECT_THROW((nnet::SGDOptimizer<Traits>(-0.1)), std::invalid_argument);
     EXPECT_THROW((nnet::MomentumOptimizer<Traits>(0.01, 1.0)), std::invalid_argument);
     EXPECT_THROW((nnet::AdamOptimizer<Traits>(0.01, 0.9, 1.0)), std::invalid_argument);
+}
+
+TEST(Optimizers, DoubleInterimUpdateAndLoadStateDictStrongExceptionSafety) {
+    auto net = makeSingleParamNet(2.0, 0.0);
+    nnet::NesterovMomentumOptimizer<Traits> nag(0.1, 0.9);
+    nag.applyInterimUpdate(net);
+    EXPECT_THROW(nag.applyInterimUpdate(net), std::logic_error);
+    nag.revertInterimUpdate(net);
+
+    nnet::AdamOptimizer<Traits> adam(0.005, 0.9, 0.999, 1e-8, 0.01);
+    setGrads(net, 1.0, 0.0);
+    adam.step(net);
+    ASSERT_EQ(adam.stepCount(), 1U);
+
+    // Malformed metadata (beta2 >= 1) must throw without mutating stepCount or learningRate.
+    nlohmann::json badMeta{
+        {"type", "adam"}, {"step", 99U}, {"learning_rate", 0.5}, {"beta1", 0.8}, {"beta2", 1.5},
+    };
+    EXPECT_THROW(adam.loadStateDict({}, badMeta), std::invalid_argument);
+    EXPECT_EQ(adam.stepCount(), 1U);
+    EXPECT_DOUBLE_EQ(adam.learningRate(), 0.005);
 }
 
 } // namespace

@@ -275,6 +275,67 @@ TEST(Safetensors, RejectsCorruptAndTruncatedFiles) {
     // Non-existent path.
     EXPECT_THROW((void)nnet::safetensors::readSafetensors("/nonexistent/nnet_missing_file.safetensors"),
                  std::runtime_error);
+
+    // Negative shape dimension in raw JSON header must be rejected rather than wrapping to SIZE_MAX.
+    {
+        const std::string badHeader = R"({"w":{"dtype":"F64","shape":[-1,2],"data_offsets":[0,16]}})";
+        const std::uint64_t len = badHeader.size();
+        std::ofstream ofs(tmp.path(), std::ios::binary);
+        for (std::size_t i = 0; i < 8; ++i) {
+            ofs.put(static_cast<char>((len >> (8U * i)) & 0xFFU));
+        }
+        ofs.write(badHeader.data(), static_cast<std::streamsize>(badHeader.size()));
+        const std::string zeros(16, '\0');
+        ofs.write(zeros.data(), static_cast<std::streamsize>(zeros.size()));
+    }
+    EXPECT_THROW((void)nnet::safetensors::readSafetensors(tmp.path()), std::runtime_error);
+}
+
+TEST(Safetensors, LoadCheckpointIsStronglyExceptionSafeAndChecksVersion) {
+    TempFileGuard tmp("nnet_test_strong_safety.safetensors");
+
+    nnet::NeuralNetwork<Traits> savedNet;
+    auto& savedFc = savedNet.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(2, 2, nnet::LayerType::OUTPUT);
+    savedFc.weights() << 10.0, 20.0, 30.0, 40.0;
+    savedFc.bias() << 5.0, 6.0;
+
+    nnet::AdamOptimizer<Traits> savedOpt(0.01);
+    nnet::saveCheckpoint(savedNet, savedOpt, tmp.path());
+
+    // Target network starts with distinct weights; loading with a mismatched optimizer must NOT overwrite them.
+    nnet::NeuralNetwork<Traits> targetNet;
+    auto& targetFc = targetNet.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(2, 2, nnet::LayerType::OUTPUT);
+    targetFc.weights() << 1.0, 2.0, 3.0, 4.0;
+    targetFc.bias() << -1.0, -2.0;
+    const MatrixXd origWeights = targetFc.weights();
+    const Traits::VectorXType origBias = targetFc.bias();
+
+    nnet::SGDOptimizer<Traits> wrongOpt(0.01);
+    EXPECT_THROW((void)nnet::loadCheckpoint(targetNet, wrongOpt, tmp.path()), std::invalid_argument);
+    EXPECT_EQ(targetFc.weights(), origWeights);
+    EXPECT_EQ(targetFc.bias(), origBias);
+
+    // Unsupported format version must fail cleanly.
+    auto file = nnet::safetensors::readSafetensors(tmp.path());
+    file.metadata["nnet.format_version"] = "999";
+    nnet::safetensors::writeSafetensors(tmp.path(), file);
+    EXPECT_THROW((void)nnet::loadModel<Traits>(tmp.path()), std::runtime_error);
+}
+
+TEST(Safetensors, LayerFactorySupportsOpenClosedCustomRegistration) {
+    auto factory = nnet::LayerFactory<Traits>::makeDefault();
+    factory.registerActivation("custom_alias_relu", [](std::size_t n, nlohmann::json const&) {
+        return std::make_unique<nnet::ActivationLayer<Traits, nnet::ReLUActivation>>(n);
+    });
+
+    const nlohmann::json arch = nlohmann::json::array({
+        nlohmann::json{{"type", "fully_connected"}, {"num_inputs", 2}, {"num_outputs", 3}, {"layer_type", "input"}},
+        nlohmann::json{{"type", "activation"}, {"activation", "custom_alias_relu"}, {"num_features", 3}},
+    });
+    const auto net = factory.createNetwork(arch);
+    EXPECT_EQ(net.numLayers(), 2U);
+    EXPECT_EQ(net.numInputs(), 2U);
+    EXPECT_EQ(net.numOutputs(), 3U);
 }
 
 } // namespace

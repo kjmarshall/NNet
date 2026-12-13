@@ -28,8 +28,7 @@ constexpr double BIN_SIZE_PERCENTAGE = 100.0 / static_cast<double>(PROGRESS_BAR_
 } // namespace
 
 ProgressBar::ProgressBar(std::size_t numIterations, std::string_view initialMessage, std::ostream& os)
-    : mTotalIterations(numIterations), mNumberOfTicks(0), mEnded(false),
-      mLengthOfLastPrintedMessage(initialMessage.size()), mOut(&os) {
+    : mTotalIterations(numIterations), mEnded(false), mLengthOfLastPrintedMessage(initialMessage.size()), mOut(&os) {
     (*mOut) << initialMessage << '\n';
     (*mOut) << generateProgressBar(computePercentage()) << '\r' << std::flush;
 }
@@ -76,7 +75,7 @@ void ProgressBar::endProgressBar() noexcept {
     if (!mEnded && mOut != nullptr) {
         try {
             (*mOut) << "\n\n";
-        } catch (...) {
+        } catch (...) { // NOLINT(bugprone-empty-catch)
             // Destructors must never propagate stream exceptions.
         }
     }
