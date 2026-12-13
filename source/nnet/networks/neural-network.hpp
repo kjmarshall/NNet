@@ -181,6 +181,30 @@ template <NumericTraitsLike Traits = DoubleTraits> class NeuralNetwork {
         return result;
     }
 
+    /// Returns mutable non-trainable state buffer views with canonical names ("layer.<idx>.<buffer>").
+    [[nodiscard]] std::vector<BufferView<NumericType>> namedBuffers() {
+        std::vector<BufferView<NumericType>> result;
+        for (std::size_t i = 0; i < mLayers.size(); ++i) {
+            for (auto& buffer : mLayers[i]->buffers()) {
+                buffer.name = "layer." + std::to_string(i) + "." + buffer.name;
+                result.push_back(std::move(buffer));
+            }
+        }
+        return result;
+    }
+
+    /// Returns const non-trainable state buffer views with canonical names ("layer.<idx>.<buffer>").
+    [[nodiscard]] std::vector<ConstBufferView<NumericType>> namedConstBuffers() const {
+        std::vector<ConstBufferView<NumericType>> result;
+        for (std::size_t i = 0; i < mLayers.size(); ++i) {
+            for (auto& buffer : mLayers[i]->constBuffers()) {
+                buffer.name = "layer." + std::to_string(i) + "." + buffer.name;
+                result.push_back(std::move(buffer));
+            }
+        }
+        return result;
+    }
+
     [[nodiscard]] nlohmann::json architectureConfig() const {
         nlohmann::json layers = nlohmann::json::array();
         for (auto const& layerPtr : mLayers) {

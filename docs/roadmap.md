@@ -15,9 +15,9 @@ This document records planned feature additions (Phase 4) and longer-term archit
 
 ## Phase 4: Layers, Schedulers, Regularization & Spatial Ops
 
-These additions fit cleanly onto the current v2.0 architecture (`BaseLayer`, `ParameterView`, stateless `predict()` vs. stateful `forward()`, and Safetensors checkpoints). Sections 4.2 (learning-rate schedulers & gradient utilities) and 4.4 (evaluation diagnostics & scientific-ML activations) are **implemented**; 4.1 and 4.3 remain planned.
+These additions fit cleanly onto the current v2.0 architecture (`BaseLayer`, `ParameterView`, stateless `predict()` vs. stateful `forward()`, and Safetensors checkpoints). Sections 4.1 (normalization, regularization & residual layers), 4.2 (learning-rate schedulers & gradient utilities), and 4.4 (evaluation diagnostics & scientific-ML activations) are **implemented**; 4.3 remains planned.
 
-### 4.1 Normalization, Regularization & Residual Layers *(planned)*
+### 4.1 Normalization, Regularization & Residual Layers *(implemented)*
 - **`LayerNormLayer`:** Per-sample feature normalization $\hat{x}_{ib} = (x_{ib} - \mu_b)/\sqrt{\sigma_b^2 + \varepsilon}$, $y_{ib} = \gamma_i \hat{x}_{ib} + \beta_i$. Exposes learnable $\gamma, \beta$ tagged so AdamW/SGD skip weight decay on them. Works identically for `batchSize = 1` (online learning) and requires no running stats.
 - **`DropoutLayer(p)`:** Inverted dropout scaling by $1/(1 - p)$ during `forward()`/`backward()`, and a clean identity pass during stateless `predict()` (no global train/eval mode toggle needed).
 - **`BatchNorm1dLayer`:** Per-feature batch normalization with learnable $\gamma, \beta$ plus exponential moving average `running_mean` and `running_var`. Introduces a **non-trainable state buffer** interface (`buffers()` / `constBuffers()`) on `BaseLayer` persisted in Safetensors alongside weights.

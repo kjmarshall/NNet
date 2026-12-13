@@ -114,6 +114,60 @@ the factor $1/B$ is already contained in $\pderiv{E}{\hat{\vect{Y}}}$, so
 Eq.~\eqref{eq:grad-matrix} automatically produces the exact mean batch gradients
 with no additional division by $B$ inside the optimizer.
 
+\subsection{Normalization, Dropout, and Residual Layers}
+\label{sec:norm-dropout-res}
+
+In addition to affine layers, NNet provides batched normalization, regularization, and
+composite skip-connection layers whose stateless \texttt{predict()} and stateful
+\texttt{forward()} methods separate inference from training without global mode flags:
+\begin{itemize}
+\item \textbf{Layer Normalization (\texttt{LayerNormLayer}):}
+  Normalizes across features $i \in \{0,\dots,D-1\}$ independently per sample $b$
+  (valid for any $B \ge 1$):
+  \begin{align}
+    \mu_{b} &= \frac{1}{D}\sum_{i=0}^{D-1} x_{ib}, &
+    \sigma_{b}^{2} &= \frac{1}{D}\sum_{i=0}^{D-1} (x_{ib} - \mu_{b})^{2}, &
+    r_{b} &= (\sigma_{b}^{2} + \varepsilon)^{-1/2}, \\
+    \hat{x}_{ib} &= (x_{ib} - \mu_{b})\, r_{b}, &
+    y_{ib} &= \gamma_{i}\hat{x}_{ib} + \beta_{i}.
+  \end{align}
+  With $\tilde{\Delta}_{ib} = \Delta_{ib}\gamma_{i}$, the exact gradients are
+  \begin{align}
+    \pderiv{E}{\gamma_{i}} &= \sum_{b=0}^{B-1} \Delta_{ib}\hat{x}_{ib}, &
+    \pderiv{E}{\beta_{i}} &= \sum_{b=0}^{B-1} \Delta_{ib}, \\
+    \pderiv{E}{x_{ib}} &= r_{b}\!\left(
+      \tilde{\Delta}_{ib}
+      - \frac{1}{D}\sum_{j=0}^{D-1} \tilde{\Delta}_{jb}
+      - \hat{x}_{ib}\frac{1}{D}\sum_{j=0}^{D-1} \tilde{\Delta}_{jb}\hat{x}_{jb}
+    \right).
+  \end{align}
+\item \textbf{Batch Normalization (\texttt{BatchNorm1dLayer}):}
+  During \texttt{forward()} ($B \ge 2$), normalizes each feature $i$ across the minibatch
+  using batch mean $\mu_{i}$ and biased variance $\sigma_{i}^{2}$ with the dual VJP
+  (averaging over $b \in \{0,\dots,B-1\}$ instead of $j$), while updating non-trainable
+  exponential moving average buffers (\texttt{buffers()}):
+  \begin{align}
+    \bar{\mu}_{i} &\leftarrow (1 - m)\,\bar{\mu}_{i} + m\,\mu_{i}, &
+    \bar{\sigma}_{i}^{2} &\leftarrow (1 - m)\,\bar{\sigma}_{i}^{2} + m\,\frac{B}{B-1}\,\sigma_{i}^{2}.
+  \end{align}
+  Stateless \texttt{predict()} normalizes any batch ($B \ge 1$) using
+  $(\bar{\mu}_{i}, \bar{\sigma}_{i}^{2})$ without mutating buffers. Both \texttt{LayerNormLayer}
+  and \texttt{BatchNorm1dLayer} tag $\gamma,\beta$ as \texttt{NORM\_PARAM} so weight decay skips them.
+\item \textbf{Inverted Dropout (\texttt{DropoutLayer}, drop probability $p \in [0, 1)$):}
+  During \texttt{forward()}, samples i.i.d.\ masks $M_{ib} \in \{0, (1 - p)^{-1}\}$ with
+  $\Pr(M_{ib} \neq 0) = 1 - p$ so $\mathbb{E}[M_{ib} x_{ib}] = x_{ib}$, and applies the
+  same cached mask in \texttt{backward()}; \texttt{predict()} is the exact identity map.
+\item \textbf{Residual Block (\texttt{ResidualBlock}):}
+  Composes an owned inner sequence $F(\vect{x})$ with either an identity skip
+  ($d_{\text{in}} = d_{\text{out}}$) or a learnable linear projection shortcut
+  $S(\vect{x})$ (defaulting to a dense projection when $d_{\text{in}} \neq d_{\text{out}}$):
+  \begin{align}
+    \vect{y} &= S(\vect{x}) + F(\vect{x}), &
+    \pderiv{E}{\vect{x}} &= \left(\pderiv{S}{\vect{x}}\right)^{T}\!\vect{\Delta}
+                           + \left(\pderiv{F}{\vect{x}}\right)^{T}\!\vect{\Delta}.
+  \end{align}
+\end{itemize}
+
 \section{Activation Functions and Vector--Jacobian Products}
 \label{sec:activation-fun}
 
@@ -462,7 +516,7 @@ For quantitative generalization checks without external boilerplate,
 NNet v2.0 separates model definition, training orchestration, and persistence into independent components:
 \begin{enumerate}
 \item \textbf{C++20 Concepts \& Traits:} Compile-time policies (\texttt{ActivationPolicy}, \texttt{LossPolicy}, \texttt{WeightInitializer}) are checked directly at template boundaries via C++20 \texttt{concepts}.
-\item \textbf{Uniform Parameter Views:} Layers expose zero-copy Eigen \texttt{Map} descriptors (\texttt{ParameterView}) tagged as \texttt{WEIGHT}, \texttt{BIAS}, or \texttt{ACTIVATION\_PARAM}, allowing optimizers, gradient clippers, initializers, and checkpoints to work uniformly without runtime downcasting.
+\item \textbf{Uniform Parameter \& Buffer Views:} Layers expose zero-copy Eigen \texttt{Map} descriptors (\texttt{ParameterView} tagged as \texttt{WEIGHT}, \texttt{BIAS}, \texttt{ACTIVATION\_PARAM}, or \texttt{NORM\_PARAM}, plus non-trainable \texttt{BufferView} state buffers), allowing optimizers, gradient clippers, initializers, \texttt{EarlyStopping}, and checkpoints to work uniformly across dense, normalization, activation, and composite residual layers without runtime downcasting.
 \item \textbf{Online and Epoch Training:} \texttt{NeuralNetwork::predict} runs stateless inference independently of any trainer, while \texttt{NetworkTrainer} supports both shuffled epoch loops (\texttt{trainEpoch}) and incremental online updates (\texttt{trainBatch} / \texttt{trainSample}) with optional post-backward hooks.
 \item \textbf{Safetensors Persistence:} Model checkpoints (\texttt{saveModel} and \texttt{loadModel}) store declarative JSON architecture metadata alongside row-major little-endian IEEE-754 parameter tensors in the open Safetensors binary format. Full training checkpoints (via \texttt{saveCheckpoint} and \texttt{loadCheckpointModel}) additionally store optimizer moment/velocity buffers, step counters, and optional learning-rate scheduler metadata (\texttt{nnet.scheduler}) so interrupted or online training resumes bit-for-bit identically.
 \end{enumerate}

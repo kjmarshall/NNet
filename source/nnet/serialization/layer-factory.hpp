@@ -2,7 +2,10 @@
 
 #include "layers/activation-layer.hpp"
 #include "layers/base-layer.hpp"
+#include "layers/dropout-layer.hpp"
 #include "layers/fully-connected-layer.hpp"
+#include "layers/normalization-layer.hpp"
+#include "layers/residual-block.hpp"
 #include "networks/neural-network.hpp"
 #include "utils/concepts.hpp"
 #include "utils/numeric-traits.hpp"
@@ -26,9 +29,16 @@ template <NumericTraitsLike Traits = DoubleTraits> class LayerFactory {
     using NumericType = typename Traits::NumericType;
     using BaseLayerPtr = std::unique_ptr<BaseLayer<Traits>>;
     using LayerCreator = std::function<BaseLayerPtr(nlohmann::json const&)>;
+    using CompositeLayerCreator = std::function<BaseLayerPtr(nlohmann::json const&, LayerFactory const&)>;
     using ActivationCreator = std::function<BaseLayerPtr(std::size_t numFeatures, nlohmann::json const& params)>;
 
     void registerLayer(std::string typeName, LayerCreator creator) {
+        mLayerCreators.insert_or_assign(
+            std::move(typeName),
+            [fn = std::move(creator)](nlohmann::json const& cfg, LayerFactory const&) { return fn(cfg); });
+    }
+
+    void registerCompositeLayer(std::string typeName, CompositeLayerCreator creator) {
         mLayerCreators.insert_or_assign(std::move(typeName), std::move(creator));
     }
 
@@ -56,7 +66,7 @@ template <NumericTraitsLike Traits = DoubleTraits> class LayerFactory {
         if (it == mLayerCreators.end()) {
             throw std::invalid_argument("Unsupported layer type in config: " + type);
         }
-        return it->second(cfg);
+        return it->second(cfg, *this);
     }
 
     [[nodiscard]] NeuralNetwork<Traits> createNetwork(nlohmann::json const& layersJson) const {
@@ -80,6 +90,46 @@ template <NumericTraitsLike Traits = DoubleTraits> class LayerFactory {
                                        : LayerType::HIDDEN;
             return std::make_unique<FullyConnectedLayer<Traits>>(numIn, numOut, layerType);
         });
+
+        factory.registerLayer("layer_norm", [](nlohmann::json const& cfg) -> BaseLayerPtr {
+            const auto numFeatures = cfg.at("num_features").get<std::size_t>();
+            const auto eps = cfg.value("eps", NumericType{1e-5});
+            return std::make_unique<LayerNormLayer<Traits>>(numFeatures, eps);
+        });
+
+        factory.registerLayer("batch_norm_1d", [](nlohmann::json const& cfg) -> BaseLayerPtr {
+            const auto numFeatures = cfg.at("num_features").get<std::size_t>();
+            const auto eps = cfg.value("eps", NumericType{1e-5});
+            const auto momentum = cfg.value("momentum", NumericType{0.1});
+            return std::make_unique<BatchNorm1dLayer<Traits>>(numFeatures, eps, momentum);
+        });
+
+        factory.registerLayer("dropout", [](nlohmann::json const& cfg) -> BaseLayerPtr {
+            const auto numFeatures = cfg.at("num_features").get<std::size_t>();
+            const auto dropProb = cfg.value("drop_prob", NumericType{0.5});
+            return std::make_unique<DropoutLayer<Traits>>(numFeatures, dropProb);
+        });
+
+        factory.registerCompositeLayer(
+            "residual_block", [](nlohmann::json const& cfg, LayerFactory const& self) -> BaseLayerPtr {
+                if (!cfg.contains("layers") || !cfg.at("layers").is_array()) {
+                    throw std::invalid_argument("residual_block config requires a JSON array 'layers'");
+                }
+                std::vector<BaseLayerPtr> innerLayers;
+                for (auto const& childCfg : cfg.at("layers")) {
+                    innerLayers.push_back(self.createLayer(childCfg));
+                }
+                const auto layerType = cfg.contains("layer_type")
+                                           ? layerTypeFromString(cfg.at("layer_type").get<std::string>())
+                                           : LayerType::RESIDUAL;
+                if (cfg.contains("shortcut") && !cfg.at("shortcut").is_null()) {
+                    auto shortcut = self.createLayer(cfg.at("shortcut"));
+                    return std::make_unique<ResidualBlock<Traits>>(std::move(innerLayers), std::move(shortcut),
+                                                                   layerType);
+                }
+                return std::make_unique<ResidualBlock<Traits>>(std::move(innerLayers), /*useProjectionShortcut=*/false,
+                                                               layerType);
+            });
 
         factory.registerActivation("identity", [](std::size_t n, nlohmann::json const&) -> BaseLayerPtr {
             return std::make_unique<ActivationLayer<Traits, IdentityActivation>>(n);
@@ -130,7 +180,7 @@ template <NumericTraitsLike Traits = DoubleTraits> class LayerFactory {
     }
 
   private:
-    std::unordered_map<std::string, LayerCreator> mLayerCreators;
+    std::unordered_map<std::string, CompositeLayerCreator> mLayerCreators;
     std::unordered_map<std::string, ActivationCreator> mActivationCreators;
 };
 
