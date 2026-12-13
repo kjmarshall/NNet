@@ -1,10 +1,8 @@
 \documentclass[12pt,notitlepage]{article}
 \usepackage{hyperref}
 \usepackage{amsmath,amsfonts,amssymb,amsthm}
-% \usepackage{kbordermatrix}
-% theorem preambles
 \newtheorem{mydef}{Definition}
-\usepackage{graphicx}			% allows us to import images
+\usepackage{graphicx}
 \usepackage{listings}
 \lstset{
   breaklines=true
@@ -14,300 +12,381 @@
 \usepackage{cmds}
 \hypersetup{colorlinks=true}
 \usepackage[text={7in,10in}]{geometry}
-% \setlength{\parindent}{0in}
 
 % matrix columns
 \newcommand\scalemath[2]{\scalebox{#1}{\mbox{\ensuremath{\displaystyle #2}}}}
 \setcounter{MaxMatrixCols}{20}
 
 \begin{document}
-\title{Neural Network Notes}
+\title{Neural Network Notes (NNet v2.0)}
 \author{Kevin J. Marshall}
 \maketitle
 
 \section{Feedforward Neural Networks}
-\label{sec:ff-=nn}
+\label{sec:ff-nn}
 The basic computational units of a neural network (NN) are called
-neurons.  Neurons are grouped together in finite sets called layers.
-The structure of a neural network consists of an input layer followed
-by a finite set of hidden computational layers and a final output
-layer.  In feedforward NNs, information flows in a single direction from the
-inputs to the outputs and the computation graph may always be
-interpreted as a directed acyclic
-graph (DAG).  Since the computational graph is a DAG, the neural
-network may always be arranged such that each layer of the feedforward
-NN only depends on  the layer to its left (the input side).  This can
-be accomplished by performing a topological sort on the neurons
-(nodes) of the DAG and
-grouping them into layers $l_{k}$ with depth $k$ where $l_{k} \equiv \{n_{0},\dots,n_{k-1}\}$ is the
-set of all neurons in layer $k$.  Upon arranging the $K$ layers from
-$l_{0},l_{1},\dots,l_{K}$ each layer's neuron set $l_{k}$ will only depend
-on neurons from the set of layers $\{l_{j<k}\}$.
+neurons. Neurons are grouped together in finite sets called layers.
+A feedforward network consists of an input interface followed by a
+finite sequence of computational layers (affine projections and
+nonlinear activations) terminating at an output layer. Because
+information flows in a single direction without cycles, the
+computation graph is a directed acyclic graph (DAG) that can be
+topologically ordered into layers $l_{0}, l_{1}, \dots, l_{K}$, where
+each layer $l_{k}$ depends only on outputs from earlier layers.
 
-\subsection{Matrix Representation}
+Throughout these notes we use Einstein summation notation (ESN) over
+repeated tensor indices unless an explicit summation symbol is shown
+for clarity.
+
+\subsection{Batched Matrix Representation}
 \label{sec:matrix-rep}
 
-During training, a set of $N$ vector valued input-output pairs $\{(\vx_{0},\vy_{0}), \dots,
-(\vx_{N-1},\vy_{N-1})\}$ is fed into the network.  For each layer, $k$, the
-following computation is carried out,
+During training or inference, a minibatch of $B$ vector-valued
+input--target pairs $\{(\vx_{0},\vy_{0}), \dots, (\vx_{B-1},\vy_{B-1})\}$
+is packed column-wise into column-major matrices
+$\vect{X} \in \mathbb{R}^{d_{0} \times B}$ and
+$\vect{Y} \in \mathbb{R}^{d_{K} \times B}$ (matching Eigen's default
+column-major layout so each sample column is contiguous in memory).
+
+In NNet v2.0, affine transformations and elementwise/vector
+activations are composed as separate layers, and each affine layer
+stores its weight matrix $\vect{W}^{k} \in \mathbb{R}^{d_{k} \times d_{k-1}}$
+and bias vector $\vect{b}^{k} \in \mathbb{R}^{d_{k}}$ separately (matching
+PyTorch's \texttt{nn.Linear} convention and ensuring that weight decay
+does not penalize biases). For an affine layer $k$ taking activations
+$\vect{A}^{k-1} \in \mathbb{R}^{d_{k-1} \times B}$ to pre-activations
+$\vect{O}^{k} \in \mathbb{R}^{d_{k} \times B}$:
 \begin{align}
-  \label{eq:activation-component}
-  o_{j}^{k} &= w_{ij}^{k}a_{i}^{k-1}\\
-  \label{eq:output-component}
-  a_{j}^{k} &= f( o_{j}^{k})  
+  \label{eq:affine-component}
+  O_{ib}^{k} &= W_{ij}^{k} A_{jb}^{k-1} + b_{i}^{k}, \\
+  \label{eq:affine-matrix}
+  \vect{O}^{k} &= \vect{W}^{k} \vect{A}^{k-1} + \vect{b}^{k} \vect{1}_{B}^{T},
 \end{align}
-where we have used Einstein summation notation in
-Eqns.~\ref{eq:activation-component} and \ref{eq:output-component} and
-where the associated vector expressions are
-\begin{align}
+followed by an activation layer $f^{k}: \mathbb{R}^{d_{k}} \to \mathbb{R}^{d_{k}}$ applied column-wise:
+\begin{equation}
   \label{eq:activation-matrix}
-  \vect{o}^{k} &= (\vect{W}^{k})^{T}\vect{a}^{k-1}\\
-  \label{eq:output-matrix}
-  \vect{a}^{k} &= f(\vect{o}^{k})
+  \vect{A}^{k} = f^{k}(\vect{O}^{k}),
+\end{equation}
+where:
+\begin{itemize}
+\item $A_{jb}^{k-1}$ is the $j$-th input feature of sample $b$ entering layer $k$ ($0 \le j < d_{k-1}$, $0 \le b < B$).
+\item $W_{ij}^{k}$ is the weight connecting input feature $j$ to output neuron $i$ ($0 \le i < d_{k}$).
+\item $b_{i}^{k}$ is the bias of output neuron $i$.
+\item $O_{ib}^{k}$ is the affine pre-activation of neuron $i$ for sample $b$, and $A_{ib}^{k}$ is its post-activation output.
+\end{itemize}
+
+\subsection{Batched Backpropagation in ESN}
+\label{sec:backprop}
+
+Let $E(\hat{\vect{Y}}, \vect{Y})$ be a scalar batch loss evaluated on the
+network output $\hat{\vect{Y}} = \vect{A}^{K} \in \mathbb{R}^{d_{K} \times B}$.
+Define the upstream sensitivity entering the output side of an affine layer $k$ as
+\begin{equation}
+  \label{eq:delta-def}
+  \Delta_{ib}^{k} \equiv \pderiv{E}{O_{ib}^{k}}.
+\end{equation}
+Applying the chain rule to Eq.~\eqref{eq:affine-component} yields the exact
+parameter gradients and the input sensitivity propagated backward to layer $k-1$:
+\begin{align}
+  \label{eq:grad-W}
+  \pderiv{E}{W_{pq}^{k}}
+  &= \pderiv{E}{O_{ib}^{k}} \pderiv{}{W_{pq}^{k}}\!\left(W_{ij}^{k} A_{jb}^{k-1} + b_{i}^{k}\right)
+   = \Delta_{ib}^{k} \delta_{ip}\delta_{jq} A_{jb}^{k-1}
+   = \Delta_{pb}^{k} A_{qb}^{k-1}, \\
+  \label{eq:grad-b}
+  \pderiv{E}{b_{p}^{k}}
+  &= \pderiv{E}{O_{ib}^{k}} \delta_{ip}
+   = \sum_{b=0}^{B-1} \Delta_{pb}^{k}, \\
+  \label{eq:grad-A}
+  \pderiv{E}{A_{qb}^{k-1}}
+  &= \pderiv{E}{O_{ic}^{k}} W_{ij}^{k} \delta_{jq} \delta_{cb}
+   = W_{iq}^{k} \Delta_{ib}^{k}.
 \end{align}
-In these equations
-\begin{itemize}
-\item $o_{j}^{k}$ is the output computation of neuron $j$ in layer $k$
-  and $\vect{o}^{k}$ is a vector with row dimension $|n_{k}+1|$ including a bias term.
-\item $a_{j}^{k}$ is the nonlinear output or activation of neuron $j$ in layer $k$ after
-  passing through the nonlinear function $f(\cdot)$
-\item $\vect{W}^{k}$ is the weight matrix of layer $k$ such that
-  elements $W_{ij}^{k}$ describe the weight associated with the $i$'th
-  neuron input in layer $k-1$ to the $j$'th neuron in layer $k$.
-  The dimensions of the weight matrix are $( d_{k-1} + 1 ) \times
-  d_{k}$ where $d_{k-1} = |l_{k-1}|$ and $d_{k}
-  = |l_{k}|$ are the number of neurons in layers $k-1$ and $k$ and
-  $+1$ accounts for weights associated with the bias neuron.
-\item $f(\cdot;j,k)$ is a nonlinear activation function $f: \mathbb{R}^{n_{k}} \to
-  \mathbb{R}^{n_{k}}$ which may be different for each layer and each neuron.  Historically
-  this function is taken to be the same for all neurons in all hidden
-  layers,
-  $f( \cdot; j,k ) = f( \cdot )$, and often takes the form of the
-  logistic function
-  \begin{equation}
-    \label{eq:logistic-fun}
-    f(x) = \frac{A}{1+\exp(-r(x-x_{0}))}
-  \end{equation}
-  where $A$ is the curve's maximum value, $x_{0}$ is the x-value of
-  the functions midpoint, and $r$ is the logistic growth rate
-  (steepness of the curve).  Standard practice uses $A=1, r=1, x_{0} =
-  0$ which centers the function at $x=0$ and scales the input between
-  to $(0,1)$ however the shape of this curve may adjusted in order to
-  transform and/or scale layer outputs.
-\end{itemize}
-Once the information flow reaches the output layer, $l_{K}$, an error
-may be computed for each input based on the nodal output values
-$\hat{y}_{n}$ and the target values $y_{n}$.  Gradient decent
-techniques attempt to minimize the error by adjusting the weights.
-Weight update rules involve computing
-\begin{equation}
-  \label{eq:error-grad}
-  \begin{split}
-    \pderiv{E}{w^{k}_{ij}} &=
-    \pderiv{E}{o_{l}^{k}}\pderiv{o_{l}^{k}}{w_{ij}^{k}}\\
-    &= \pderiv{E}{o_{l}^{k}} \pderiv{}{w_{ij}^{k}}\left( w_{ml}^{k}o^{k-1}_{m} \right)\\
-    &= \pderiv{E}{o_{l}^{k}}\delta_{mi}\delta_{jl}o_{m}^{k-1}\\
-    &= \delta_{j}^{k}o_{i}^{k-1}
-  \end{split}
-\end{equation}
+In matrix form (matching \texttt{FullyConnectedLayer::backward}):
+\begin{align}
+  \label{eq:grad-matrix}
+  \pderiv{E}{\vect{W}^{k}} &= \vect{\Delta}^{k} (\vect{A}^{k-1})^{T}, &
+  \pderiv{E}{\vect{b}^{k}} &= \vect{\Delta}^{k} \vect{1}_{B}, &
+  \pderiv{E}{\vect{A}^{k-1}} &= (\vect{W}^{k})^{T} \vect{\Delta}^{k}.
+\end{align}
+Note that when $E$ is the mean loss over the batch ($E = \frac{1}{B}\sum_{b} E_{b}$),
+the factor $1/B$ is already contained in $\pderiv{E}{\hat{\vect{Y}}}$, so
+Eq.~\eqref{eq:grad-matrix} automatically produces the exact mean batch gradients
+with no additional division by $B$ inside the optimizer.
 
-\subsection{Bias}
-\label{sec:bias}
-A bias term has been hidden in Eqn.~\ref{eq:activation-matrix} such
-that $\vect{W}^{T}$ is given by
-\begin{equation}
-  \label{eq:wmat-explicit}
-  (\vect{W}^{k})^{T}\vect{a}^{k-1} =
-  \begin{bmatrix}
-    w_{00} & w_{10} & \dots & w_{n_{k-1}0} & w_{b_{k-1}0} \\
-    \vdots & \vdots & \vdots & \vdots & \vdots \\
-    w_{0n_{k}} & w_{1n_{k}} & \dots & w_{n_{k-1}n_{k}} & w_{b_{k-1}n_{k}}
-  \end{bmatrix}
-  \begin{bmatrix}
-    a_{0}^{k-1}\\
-    \vdots\\
-    a_{n_{k-1}}^{k-1}\\
-    1
-  \end{bmatrix}
-\end{equation}
-for $|l_{k}|=n_{k}$ and $|l_{k-1}|=n_{k-1}$ neurons in layers $k$ and $k-1$ and a bias
-weight vector of $[w_{b_{k-1}0},\dots,w_{b_{k-1}n_{k}}]^{T}$.  In
-general, layers contain a decreasing number of nodes as the depth
-increases, i.e. $|l_{k}| \le |n_{k-1}|$.
-
-\subsection{Activation Functions}
+\section{Activation Functions and Vector--Jacobian Products}
 \label{sec:activation-fun}
-Activation functions act on neuron layer outputs and may be interpreted as
-individual layers themselves.  These functions introduce
-non-linearities into the prediction model.  Several common activation
-functions and their derivatives are given below.  In what follows we
-assume $\vect{o}^{k}$ to be the input to the activation layer and
-$\vect{a}^{k}$ to be the associated output.
+
+Each activation layer computes $\vect{a} = f(\vect{o})$ per sample column
+and, during backpropagation, maps an upstream sensitivity
+$\vect{\delta}^{\text{up}} = \pderiv{E}{\vect{a}}$ to the input sensitivity
+$\vect{\delta}^{\text{in}} = \pderiv{E}{\vect{o}}$ via the vector--Jacobian
+product (VJP):
+\begin{equation}
+  \label{eq:vjp-general}
+  \delta_{i}^{\text{in}} = \pderiv{E}{a_{j}} \pderiv{a_{j}}{o_{i}} = \delta_{j}^{\text{up}} \pderiv{a_{j}}{o_{i}}.
+\end{equation}
+For elementwise activations ($a_{j} = f(o_{j})$), the Jacobian is diagonal
+and Eq.~\eqref{eq:vjp-general} simplifies to
+$\delta_{i}^{\text{in}} = \delta_{i}^{\text{up}} f'(o_{i})$ (no sum on $i$).
+Below are all 11 activations implemented in \texttt{activation-layer.hpp}:
 
 \begin{itemize}
-\item Identity:
+\item \textbf{Identity:}
   \begin{align}
-    \label{eq:identity}
-    a_{i}^{k} &= f(o_{i}^{k}) = o_{i}^{k}\\
-    \pderiv{a_{i}^{k}}{o_{i}^{k}} &= 1
+    a_{i} &= o_{i}, &
+    \delta_{i}^{\text{in}} &= \delta_{i}^{\text{up}}.
   \end{align}
-\item Logistic:
+
+\item \textbf{Logistic (Sigmoid):}
   \begin{align}
-    \label{eq:logistic-fun}
-    a_{i}^{k} &= f(o_{i}^{k}) = \frac{1}{1+\exp(-o_{i}^{k})}\\
-    \pderiv{a_{i}^{k}}{o_{i}^{k}} &=
-                                    \frac{\exp(-o_{i}^{k})}{(1+\exp(-o_{i}^{k}))^{2}}
-                                    = f(o_{i}^{k})(1-f(o_{i}^{k}))
+    a_{i} &= \frac{1}{1 + \exp(-o_{i})} =
+    \begin{cases}
+      \dfrac{1}{1 + e^{-o_{i}}}, & o_{i} \ge 0, \\[6pt]
+      \dfrac{e^{o_{i}}}{1 + e^{o_{i}}}, & o_{i} < 0,
+    \end{cases} &
+    \delta_{i}^{\text{in}} &= \delta_{i}^{\text{up}}\, a_{i}(1 - a_{i}).
   \end{align}
-\item TanH:
+  The piecewise forward form prevents floating-point overflow for large negative $o_{i}$.
+
+\item \textbf{TanH:}
   \begin{align}
-    \label{eq:tanh-fun}
-    a_{i}^{k} &= f(o_{i}^{k}) = \tanh(o_{i}^{k})\\
-    \pderiv{a_{i}^{k}}{o_{i}^{k}} &= \sech^{2}(o_{i}^{k}) = 1 - f^{2}(o_{i}^{k})
+    a_{i} &= \tanh(o_{i}), &
+    \delta_{i}^{\text{in}} &= \delta_{i}^{\text{up}} \sech^{2}(o_{i}) = \delta_{i}^{\text{up}}(1 - a_{i}^{2}).
   \end{align}
-\item arcTan:
+
+\item \textbf{ArcTan:}
   \begin{align}
-    \label{eq:arctan-fun}
-    a_{i}^{k} &= f(o_{i}^{k}) = \arctan(o_{i}^{k})\\
-    \pderiv{a_{i}^{k}}{o_{i}^{k}} &= \frac{1}{(o_{i}^{k})^{2}+1}
+    a_{i} &= \arctan(o_{i}), &
+    \delta_{i}^{\text{in}} &= \frac{\delta_{i}^{\text{up}}}{o_{i}^{2} + 1}.
   \end{align}
-\item ReLU (rectified linear unit)
+
+\item \textbf{ReLU (Rectified Linear Unit):}
   \begin{align}
-    \label{eq:relu-fun}
-    a_{i}^{k} &= f(o_{i}^{k}) =
-                \begin{cases}
-                  o_{i}^{k}, \qquad & o_{i}^{k} \ge 0\\
-                  0, \qquad & o_{i}^{k} < 0
-                \end{cases}\\
-    \pderiv{a_{i}^{k}}{o_{i}^{k}} &=
-                                    \begin{cases}
-                                      1, \qquad & f(o_{i}^{k}) \ge 0\\
-                                      0, \qquad & f(o_{i}^{k}) < 0
-                                    \end{cases}
+    a_{i} &=
+    \begin{cases}
+      o_{i}, & o_{i} > 0, \\
+      0, & o_{i} \le 0,
+    \end{cases} &
+    \delta_{i}^{\text{in}} &=
+    \begin{cases}
+      \delta_{i}^{\text{up}}, & o_{i} > 0, \\
+      0, & o_{i} \le 0.
+    \end{cases}
   \end{align}
-\item PLU (parametric linear unit):
+  The backward mask must test the pre-activation $o_{i} > 0$ (not $a_{i} < 0$, which is always false because $a_{i} \ge 0$).
+
+\item \textbf{LeakyReLU} (fixed negative slope $\alpha \ge 0$):
   \begin{align}
-    \label{eq:plu-fun}
-    a_{i}^{k} &= f(o_{i}^{k}) =
-                \begin{cases}
-                  \alpha o_{i}^{k}, \qquad & o_{i}^{k} \ge 0\\
-                  0, \qquad & o_{i}^{k} < 0
-                \end{cases}\\
-    \pderiv{a_{i}^{k}}{o_{i}^{k}} &=
-                                    \begin{cases}
-                                      \alpha, \qquad & f(o_{i}^{k}) \ge 0\\
-                                      0, \qquad & f(o_{i}^{k}) < 0
-                                    \end{cases}
+    a_{i} &=
+    \begin{cases}
+      o_{i}, & o_{i} > 0, \\
+      \alpha o_{i}, & o_{i} \le 0,
+    \end{cases} &
+    \delta_{i}^{\text{in}} &=
+    \begin{cases}
+      \delta_{i}^{\text{up}}, & o_{i} > 0, \\
+      \alpha\, \delta_{i}^{\text{up}}, & o_{i} \le 0.
+    \end{cases}
   \end{align}
-\item ELU (exponential linear unit):
+
+\item \textbf{PReLU (Parametric ReLU, trainable slope $\alpha$):}
+  Shares the LeakyReLU forward and input-VJP formulas while additionally
+  exposing $\alpha$ as a trainable parameter with batch gradient
+  \begin{equation}
+    \label{eq:prelu-alpha-grad}
+    \pderiv{E}{\alpha} = \sum_{b=0}^{B-1} \sum_{\substack{i \\ O_{ib} \le 0}} \Delta_{ib}^{\text{up}}\, O_{ib}.
+  \end{equation}
+
+\item \textbf{ELU (Exponential Linear Unit, $\alpha \ge 0$):}
   \begin{align}
-    \label{eq:elu-fun}
-    a_{i}^{k} &= f(o_{i}^{k}) =
-                \begin{cases}
-                  \alpha ( \exp(o_{i}^{k}) - 1 ), \qquad & o_{i}^{k} \ge 0\\
-                  0, \qquad & o_{i}^{k} < 0
-                \end{cases}\\
-    \pderiv{a_{i}^{k}}{o_{i}^{k}} &=
-                                    \begin{cases}
-                                      f(o_{i}^{k}) + \alpha, \qquad & f(o_{i}^{k}) \ge 0\\
-                                      0, \qquad & f(o_{i}^{k}) < 0
-                                    \end{cases}
+    a_{i} &=
+    \begin{cases}
+      o_{i}, & o_{i} > 0, \\
+      \alpha\bigl(\exp(o_{i}) - 1\bigr), & o_{i} \le 0,
+    \end{cases} &
+    \delta_{i}^{\text{in}} &=
+    \begin{cases}
+      \delta_{i}^{\text{up}}, & o_{i} > 0, \\
+      \delta_{i}^{\text{up}}\, (a_{i} + \alpha), & o_{i} \le 0.
+    \end{cases}
   \end{align}
-\item SoftMax:
+
+\item \textbf{GELU (Gaussian Error Linear Unit):}
+  With standard normal CDF $\Phi(x) = \frac{1}{2}\!\left(1 + \erf(x/\sqrt{2})\right)$
+  and PDF $\phi(x) = \frac{1}{\sqrt{2\pi}} e^{-x^{2}/2}$:
   \begin{align}
-    \label{eq:relu-fun}
-    a_{i}^{k} &= f(o_{i}^{k}) = \frac{\exp(o_{i}^{k})}{\sum_{j}\exp(o_{j}^{k})}\\
-    \pderiv{a_{i}^{k}}{o_{j}^{k}} &= f(o_{i}^{k})\delta_{ij} - f(o_{i}^{k})f(o_{j}^{k})
+    a_{i} &= o_{i}\,\Phi(o_{i}), &
+    \delta_{i}^{\text{in}} &= \delta_{i}^{\text{up}} \bigl(\Phi(o_{i}) + o_{i}\,\phi(o_{i})\bigr).
   \end{align}
-\item LogSoftMax:
+
+\item \textbf{SoftMax:}
+  Let $m = \max_{j} o_{j}$ for numerical stability:
   \begin{align}
-    \label{eq:relu-fun}
-    a_{i}^{k} &= f(o_{i}^{k}) = o_{i}^{k} - \log\left(
-                \sum_{j}\exp(o_{j}^{k}) \right)\\
-    \pderiv{a_{i}^{k}}{o_{j}^{k}} &= \delta_{ij} - \exp_{i}(f(o_{j}^{k}))
+    a_{i} &= \frac{\exp(o_{i} - m)}{\sum_{j}\exp(o_{j} - m)}, &
+    \pderiv{a_{j}}{o_{i}} &= a_{j}\delta_{ji} - a_{j}a_{i}.
   \end{align}
+  Substituting into Eq.~\eqref{eq:vjp-general} yields an $O(d)$ VJP that avoids forming the $d \times d$ Jacobian:
+  \begin{equation}
+    \label{eq:softmax-vjp}
+    \delta_{i}^{\text{in}}
+    = \delta_{j}^{\text{up}}\bigl(a_{j}\delta_{ji} - a_{j}a_{i}\bigr)
+    = a_{i}\left(\delta_{i}^{\text{up}} - \sum_{j} a_{j}\delta_{j}^{\text{up}}\right).
+  \end{equation}
+
+\item \textbf{LogSoftMax:}
+  With $m = \max_{j} o_{j}$:
+  \begin{align}
+    a_{i} &= (o_{i} - m) - \log\!\left(\sum_{j}\exp(o_{j} - m)\right), &
+    \pderiv{a_{j}}{o_{i}} &= \delta_{ji} - \exp(a_{i}).
+  \end{align}
+  Applying Eq.~\eqref{eq:vjp-general} gives the general $O(d)$ VJP valid for any upstream gradient:
+  \begin{equation}
+    \label{eq:logsoftmax-vjp}
+    \delta_{i}^{\text{in}}
+    = \delta_{j}^{\text{up}}\bigl(\delta_{ji} - \exp(a_{i})\bigr)
+    = \delta_{i}^{\text{up}} - \exp(a_{i}) \sum_{j} \delta_{j}^{\text{up}}.
+  \end{equation}
 \end{itemize}
 
-\subsection{Loss Functions}
+\section{Loss Functions}
 \label{sec:loss-fun}
 
+For a batch of predictions $\hat{\vect{Y}} \in \mathbb{R}^{d \times B}$ and targets
+$\vect{Y} \in \mathbb{R}^{d \times B}$, every loss function in \texttt{loss-function.hpp}
+computes the sample-averaged scalar loss $E(\hat{\vect{Y}}, \vect{Y})$ and its exact
+gradient $\pderiv{E}{\hat{\vect{Y}}}$ (verified against central finite differences in the unit suite):
 
-\subsubsection{Mean Squared Error}
-\label{sec:error-mse}
-The mean squared error is a good classifier for the numeric output in
-which case weight updates are computed by minimizing the error
-\begin{equation}
-  \label{eq:error}
-  \begin{split}
-    E &= \frac{1}{2N}\sum_{n}(\hat{\vy}^{n} - \vy^{n} )^{2}\\
-    &= \frac{1}{2N}\sum_{n}(f(\vect{a}^{K};K)^{n} - \vy^{n} )^{2}\\
-    &= \frac{1}{N}\sum_{n}E_{n}\\
-  \end{split}
-\end{equation}
-where $\hat{\vy}^{n}$ and $\vy^{n}$ are respectively the
-output (prediction) vector and target vector of the $n$'th input
-$(\vx^{n},\vy^{n})$.  For the output layer we find that
-Eqn.~\ref{eq:error-grad} becomes
-\begin{equation}
-  \label{eq:error-grad-output}
-  \begin{split}
-    \pderiv{E_{n}}{w^{K}_{ij}} &=
-    \pderiv{E_{n}}{\hat{y}_{l}^{K}}\pderiv{\hat{y}_{l}^{K}}{o_{m}^{K}}\pderiv{\hat{o_{m}^{K}}}{w_{ij}^{K}}\\
-    &= (\hat{y}_{l}^{K} - y^{p}_{l} )f'(o_{l}^{K})\delta_{ml}\delta_{in}\delta_{jm}a_{n}^{K-1}\\
-    &= (\hat{y}_{j}^{K} - y^{p}_{j} )f'(o_{j}^{K})a_{i}^{K-1}
-  \end{split}
-\end{equation}
-We note that equation \ref{eq:error-grad-output} actually describes
-three layer operations which take place sequentially.  These
-operations may be described from right to left in accordance with back
-propagation as
+\begin{itemize}
+\item \textbf{Mean Squared Error (\texttt{MSELoss}):}
+  \begin{align}
+    E &= \frac{1}{2B} \sum_{b=0}^{B-1} \sum_{i=0}^{d-1} (\hat{Y}_{ib} - Y_{ib})^{2}, &
+    \pderiv{E}{\hat{Y}_{ib}} &= \frac{1}{B}(\hat{Y}_{ib} - Y_{ib}).
+  \end{align}
+
+\item \textbf{Binary Cross-Entropy (\texttt{BinaryCrossEntropyLoss}):}
+  With probabilities clamped to $p_{ib} = \operatorname{clamp}(\hat{Y}_{ib}, \varepsilon, 1 - \varepsilon)$
+  ($\varepsilon = 10^{-12}$ in \texttt{double}, $10^{-6}$ in \texttt{float}) to prevent $\log(0)$ and division by zero:
+  \begin{align}
+    E &= -\frac{1}{B} \sum_{b=0}^{B-1} \sum_{i=0}^{d-1}
+      \Bigl[ Y_{ib}\log p_{ib} + (1 - Y_{ib})\log(1 - p_{ib}) \Bigr], \\
+    \pderiv{E}{\hat{Y}_{ib}} &= \frac{1}{B} \frac{p_{ib} - Y_{ib}}{p_{ib}(1 - p_{ib})}.
+  \end{align}
+
+\item \textbf{Categorical Cross-Entropy (\texttt{CrossEntropyLoss}):}
+  With $p_{ib} = \max(\hat{Y}_{ib}, \varepsilon)$:
+  \begin{align}
+    E &= -\frac{1}{B} \sum_{b=0}^{B-1} \sum_{i=0}^{d-1} Y_{ib}\log p_{ib}, &
+    \pderiv{E}{\hat{Y}_{ib}} &= -\frac{1}{B} \frac{Y_{ib}}{p_{ib}}.
+  \end{align}
+
+\item \textbf{Negative Log-Likelihood (\texttt{LogCrossEntropyLoss}):}
+  Operating on log-probabilities $\hat{\vect{Y}} = \operatorname{LogSoftMax}(\vect{O}^{K})$:
+  \begin{align}
+    E &= -\frac{1}{B} \sum_{b=0}^{B-1} \sum_{i=0}^{d-1} Y_{ib}\hat{Y}_{ib}, &
+    \pderiv{E}{\hat{Y}_{ib}} &= -\frac{1}{B} Y_{ib}.
+  \end{align}
+  Substituting $\Delta_{jb}^{\text{up}} = -\frac{1}{B}Y_{jb}$ into Eq.~\eqref{eq:logsoftmax-vjp} for
+  one-hot targets ($\sum_{j} Y_{jb} = 1$) gives the numerically stable combined gradient
+  \begin{equation}
+    \label{eq:logsoftmax-nll-combined}
+    \pderiv{E}{O_{ib}^{K}} = \frac{1}{B}\bigl(\operatorname{softmax}(\vect{O}^{K})_{ib} - Y_{ib}\bigr).
+  \end{equation}
+\end{itemize}
+
+\section{Weight Initialization}
+\label{sec:init}
+
+To preserve activation and gradient variance across deep layers, weight matrices
+$\vect{W}^{k} \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$ are sampled i.i.d.\
+from zero-mean Gaussian distributions $\mathcal{N}(0, \sigma^{2})$ while biases are
+initialized to zero:
+\begin{itemize}
+\item \textbf{Glorot / Xavier Normal} (symmetric activations such as $\tanh$ and sigmoid):
+  \begin{equation}
+    \operatorname{Var}(W_{ij}) = \frac{2}{d_{\text{in}} + d_{\text{out}}}
+    \implies
+    \sigma = \sqrt{\frac{2}{d_{\text{in}} + d_{\text{out}}}}.
+  \end{equation}
+\item \textbf{He / Kaiming Normal} (rectified activations such as ReLU, LeakyReLU, PReLU):
+  \begin{equation}
+    \operatorname{Var}(W_{ij}) = \frac{2}{d_{\text{in}}}
+    \implies
+    \sigma = \sqrt{\frac{2}{d_{\text{in}}}}.
+  \end{equation}
+\end{itemize}
+
+\section{Optimization Algorithms}
+\label{sec:optimizers}
+
+Let $\vect{\theta}_{t}$ denote a trainable parameter tensor at step $t$ and
+$\vect{g}_{t} = \pderiv{E}{\vect{\theta}_{t}}$ its batch gradient. In NNet v2.0,
+each optimizer stores state buffers keyed by canonical parameter name
+(e.g.\ \texttt{"layer.0.weight"}), applies weight decay $\lambda \ge 0$ only to
+\texttt{WEIGHT} tensors (skipping biases and activation parameters), and supports
+state persistence via \texttt{stateDict()}:
+
+\begin{itemize}
+\item \textbf{SGD:}
+  $\vect{\theta}_{t+1} = \vect{\theta}_{t} - \eta (\vect{g}_{t} + \lambda \vect{\theta}_{t})$.
+
+\item \textbf{Polyak Momentum:}
+  \begin{align}
+    \vect{v}_{t+1} &= \mu \vect{v}_{t} - \eta (\vect{g}_{t} + \lambda \vect{\theta}_{t}), &
+    \vect{\theta}_{t+1} &= \vect{\theta}_{t} + \vect{v}_{t+1}.
+  \end{align}
+
+\item \textbf{Nesterov Accelerated Gradient (Sutskever/Goodfellow lookahead):}
+  \begin{align}
+    \tilde{\vect{\theta}}_{t} &= \vect{\theta}_{t} + \mu \vect{v}_{t}, &
+    \tilde{\vect{g}}_{t} &= \nabla E(\tilde{\vect{\theta}}_{t}) + \lambda \tilde{\vect{\theta}}_{t}, \\
+    \vect{v}_{t+1} &= \mu \vect{v}_{t} - \eta \tilde{\vect{g}}_{t}, &
+    \vect{\theta}_{t+1} &= \tilde{\vect{\theta}}_{t} - \eta \tilde{\vect{g}}_{t} = \vect{\theta}_{t} + \vect{v}_{t+1}.
+  \end{align}
+  An RAII \texttt{StepScope} guard guarantees that $\tilde{\vect{\theta}}_{t}$ is
+  rolled back to $\vect{\theta}_{t}$ if an exception interrupts the forward or backward pass.
+
+\item \textbf{AdaGrad:}
+  \begin{align}
+    \vect{r}_{t+1} &= \vect{r}_{t} + \vect{g}_{t} \odot \vect{g}_{t}, &
+    \vect{\theta}_{t+1} &= \vect{\theta}_{t} - \frac{\eta}{\varepsilon + \sqrt{\vect{r}_{t+1}}} \odot \vect{g}_{t}.
+  \end{align}
+
+\item \textbf{RMSProp:}
+  \begin{align}
+    \vect{r}_{t+1} &= \rho \vect{r}_{t} + (1 - \rho)(\vect{g}_{t} \odot \vect{g}_{t}), &
+    \vect{\theta}_{t+1} &= \vect{\theta}_{t} - \frac{\eta}{\varepsilon + \sqrt{\vect{r}_{t+1}}} \odot \vect{g}_{t}.
+  \end{align}
+
+\item \textbf{RMSProp with Nesterov Momentum:}
+  Evaluates $\vect{g}_{t} = \nabla E(\vect{\theta}_{t} + \mu \vect{v}_{t})$, updates $\vect{r}_{t+1}$ as in RMSProp, sets
+  $\vect{\Delta}_{t} = \frac{\eta}{\varepsilon + \sqrt{\vect{r}_{t+1}}} \odot \vect{g}_{t}$,
+  $\vect{v}_{t+1} = \mu \vect{v}_{t} - \vect{\Delta}_{t}$, and
+  $\vect{\theta}_{t+1} = \vect{\theta}_{t} + \vect{v}_{t+1}$.
+
+\item \textbf{Adam / AdamW} (with decoupled weight decay on \texttt{WEIGHT} tensors):
+  \begin{align}
+    \vect{\theta}_{t}' &= (1 - \eta \lambda)\,\vect{\theta}_{t}, \\
+    \vect{m}_{t} &= \beta_{1}\vect{m}_{t-1} + (1 - \beta_{1})\vect{g}_{t}, &
+    \vect{v}_{t} &= \beta_{2}\vect{v}_{t-1} + (1 - \beta_{2})(\vect{g}_{t} \odot \vect{g}_{t}), \\
+    \hat{\vect{m}}_{t} &= \frac{\vect{m}_{t}}{1 - \beta_{1}^{t}}, &
+    \hat{\vect{v}}_{t} &= \frac{\vect{v}_{t}}{1 - \beta_{2}^{t}}, \\
+    \vect{\theta}_{t+1} &= \vect{\theta}_{t}' - \eta \frac{\hat{\vect{m}}_{t}}{\sqrt{\hat{\vect{v}}_{t}} + \varepsilon}.
+  \end{align}
+\end{itemize}
+
+\section{Software Architecture and Checkpointing}
+\label{sec:architecture}
+
+NNet v2.0 separates model definition, training orchestration, and persistence into independent components:
 \begin{enumerate}
-\item Error propagation over the loss function layer,
-  \begin{equation}
-    \label{eq:error-loss-fcn}
-    \pderiv{E^{p}}{\hat{y}_{l}^{p}} = (\hat{y}_{l}^{K} - y^{p}_{l})
-  \end{equation}
-\item Error propagation over the activation layer
-  \begin{equation}
-    \label{eq:error-act-fun}
-    \pderiv{E^{p}}{a_{m}^{K}} =
-    \pderiv{E^{p}}{\hat{y}_{l}^{p}}f'(o_{l}^{K})\delta_{ml} = \pderiv{E^{p}}{\hat{y}_{m}^{p}}f'(o_{m}^{K})
-  \end{equation}
-\item Error propagation over the last layer $K$ to find gradient updates
-  \begin{equation}
-    \label{eq:error-last-layer}
-    \pderiv{E^{p}}{w_{ij}^{K}} =
-    \pderiv{E^{p}}{o_{m}^{K}}\delta_{in}\delta_{jm}a_{n}^{K-1} = \pderiv{E^{p}}{o_{j}^{K}}a_{i}^{K-1}
-  \end{equation}
+\item \textbf{C++20 Concepts \& Traits:} Compile-time policies (\texttt{ActivationPolicy}, \texttt{LossPolicy}, \texttt{WeightInitializer}) are checked directly at template boundaries via C++20 \texttt{concepts}.
+\item \textbf{Uniform Parameter Views:} Layers expose zero-copy Eigen \texttt{Map} descriptors (\texttt{ParameterView}) tagged as \texttt{WEIGHT}, \texttt{BIAS}, or \texttt{ACTIVATION\_PARAM}, allowing optimizers, initializers, and checkpoints to work across dense layers and trainable activations (\texttt{PReLU}) without runtime downcasting.
+\item \textbf{Online and Epoch Training:} \texttt{NeuralNetwork::predict} runs stateless inference independently of any trainer, while \texttt{NetworkTrainer} supports both shuffled epoch loops (\texttt{trainEpoch}) and incremental online updates (\texttt{trainBatch} / \texttt{trainSample}).
+\item \textbf{Safetensors Persistence:} Model checkpoints (\texttt{saveModel} and \texttt{loadModel}) store declarative JSON architecture metadata alongside row-major little-endian IEEE-754 parameter tensors in the open Safetensors binary format. Full training checkpoints (via \texttt{saveCheckpoint} and \texttt{loadCheckpointModel}) additionally store optimizer moment/velocity buffers and step counters so interrupted or online training resumes bit-for-bit identically.
 \end{enumerate}
-The key here is to notice that back propagation inputs are error
-gradients computed on the forward pass inputs.  Gradient update rules for
-weight matrices are obtained using stochastic variations on Euler's method.
-\subsection{Hidden Layers}
-\label{sec:hidden-layers}
-
-For hidden layers $l_{k}$, $0 \le k < K$, the calculation becomes,
-\begin{equation}
-  \label{eq:error-grad-hidden}
-  \begin{split}
-    \pderiv{E_{n}}{w^{k}_{ij}} &=
-    \pderiv{E_{n}}{o_{l}^{k}}\pderiv{o_{l}^{k}}{w_{ij}^{k}}\\
-    &=
-    \pderiv{E_{n}}{o_{m}^{k+1}}\pderiv{o_{m}^{k+1}}{o_{l}^{k}}\pderiv{o_{l}^{k}}{w_{ij}^{k}}\\
-    &=
-    \pderiv{E_{n}}{o_{m}^{k+1}}\pderiv{o_{m}^{k+1}}{o_{l}^{k}}\delta_{jl}a_{i}^{k-1}\\
-    &=
-    \pderiv{E_{n}}{o_{m}^{k+1}}\pderiv{o_{m}^{k+1}}{o_{j}^{k}}a_{i}^{k-1}\\
-    &=
-    \pderiv{E_{n}}{o_{m}^{k+1}}\pderiv{o_{m}^{k+1}}{a_{p}^{k}}\pderiv{a_{p}^{k}}{o_{j}^{k}}o_{i}^{k-1}\\ 
-    &=
-    \pderiv{E_{n}}{o_{m}^{k+1}}w_{pm}^{k+1}f'(o_{p}^{k})\delta_{pj}o_{i}^{k-1}\\ 
-    &= \delta^{k+1}_{m}w_{jm}^{k+1}f'(a_{j}^{k})o_{i}^{k-1}\\
-  \end{split}
-\end{equation}
 
 \end{document}
-
 
 %%% Local Variables:
 %%% mode: latex
