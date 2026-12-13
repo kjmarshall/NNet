@@ -1,0 +1,19 @@
+Language:        Cpp
+BasedOnStyle:    LLVM
+Standard:        c++20
+IndentWidth:     4
+TabWidth:        4
+UseTab:          Never
+ColumnLimit:     120
+PointerAlignment: Left
+SortIncludes:    CaseInsensitive
+IncludeBlocks:   Regroup
+IncludeCategories:
+  - Regex:           '<.*\.h>'
+    Priority:        4
+  - Regex:           '<'
+    Priority:        4
+  - Regex:           '"\.\.'
+    Priority:        3
+  - Regex:           '"'
+    Priority:        2

@@ -1,309 +1,252 @@
 # NNet
-NNet is a basic deep learning C++ template library that implements different types of layer based neural network architectures. The NNet library is both fast and flexible owing to its use of compile time polymorphism in layer, optimizer, and activation function design, and its use of dynamic dispatch in network training. NNet allows for the easy construction of dense fully connected feed forward networks. Data of different ranks and numeric type (e.g. float, double) can be handled in a straightforward way by overloading the `NumericTraits` template class. The library takes advantage of modern C++17 programming techniques. Examples of the library's use are provided with sample documentation discussed below.
+
+NNet is a modular, modern **C++20** neural network library built on Eigen 3.4, C++20 concepts, and spec-compliant **Safetensors** checkpoints. It pairs compile-time policy polymorphism (numeric traits, activations, loss functions, initializers constrained with C++20 `concepts`) with clean runtime layer composition (`std::unique_ptr<BaseLayer>`), column-batched matrix operations (`features x batch_size`), uniform parameter views (`ParameterView`), and stateful checkpoints for resumable and online training.
 
 ## Documentation and Derivations
-Derivations for various learning algorithms (e.g. back propagation) are documented in a LaTex document (see [docs/nnet-kmarshal.pdf](./docs/nnet-kmarshal.pdf)). All derivations exclusively use Einstein Summation Notation (ESN). Those that are unfamiliar with ESN may consult the well written ESN document [docs/esn-barr.pdf](./docs/esn-barr.pdf). 
 
-# Contributions and Contact Information
- Outside contributions as pull requests (PRs) and discussions are welcome. Feel free to contact me through GitHub.
+Mathematical derivations for batched backpropagation, activation vector-Jacobian products, loss gradients, weight initialization variances, and optimization update rules are documented in [docs/nnet-kmarshal.tex](./docs/nnet-kmarshal.tex) (compiled PDF: [docs/nnet-kmarshal.pdf](./docs/nnet-kmarshal.pdf)) using Einstein Summation Notation (ESN). For an ESN primer, see [docs/esn-barr.pdf](./docs/esn-barr.pdf).
 
 ## Table of Contents
 
-<!-- toc -->
-
 - [Getting Started](#getting-started)
-  * [Requirements](#requirements)
-- [API](#api)
-  * [Data Types and Numeric Precision Controls](#data-types-and-numeric-precision-controls)
-  * [Data Handlers](#data-handlers)
-  * [Layers](#layers)
-    + [Fully Connected Layers](#fully-connected-layers)
-    + [Activation Layers](#activation-layers)
-  * [Initializers](#initializers)
-  * [Network](#network)
-  * [Optimizers](#optimizers)
-    + [Optimizers with Momentum](#optimizers-with-momentum)
-    + [Optimizers with Adaptive Learning Rates](#optimizers-with-adaptive-learning-rates)
-    + [Optimizers with Momentum and Adaptive Learning Rates](#optimizers-with-momentum-and-adaptive-learning-rates)
-  * [Network Trainer](#network-trainer)
-- [Network Training](#network-training)
-- [Serialization, Saving, and Loading](#serialization-saving-and-loading)
-- [Todo List](#todo-list)
+  - [Building with Nix (Recommended)](#building-with-nix-recommended)
+  - [Building with CMake](#building-with-cmake)
+- [Architecture & API](#architecture--api)
+  - [Numeric Traits & C++20 Concepts](#numeric-traits--c20-concepts)
+  - [Layers & Uniform Parameter Views](#layers--uniform-parameter-views)
+  - [Activation Layers](#activation-layers)
+  - [Loss Functions](#loss-functions)
+  - [Initializers](#initializers)
+  - [NeuralNetwork](#neuralnetwork)
+  - [Optimizers](#optimizers)
+  - [Training: Epoch & Online Learning](#training-epoch--online-learning)
+  - [Data Handlers](#data-handlers)
+- [Checkpointing & Safetensors Interoperability](#checkpointing--safetensors-interoperability)
+- [Testing & Numerical Verification](#testing--numerical-verification)
+- [Roadmap](#roadmap)
 
-<!-- tocstop -->
-
-<!-- npx markdown-toc -i README.md -->
+---
 
 ## Getting Started
-The easiest way to get started using or understanding NNet is to scan through the documentation below and examine some of the examples and tests provided in the [tests](./tests) directory.
 
-### Requirements
-- A compiler that supports C++17 features (e.g. std::optional, structured bindings, constexpr if )
-- CMake >= 3.10
-- Boost >= 1.56, serialization
-- Eigen >= 3.3
-- Google Test >= 1.10
+### Building with Nix (Recommended)
 
-## API
-Basic usage of the library is shown in examples
-- regression-test.cpp
-- minst-test.cpp
+NNet ships a Nix flake ([flake.nix](./flake.nix) + [package.nix](./package.nix)) pinning Clang 21 (`clangStdenv`), CMake, Eigen 3.4, `nlohmann/json`, GoogleTest, and `treefmt-nix` (`clang-format` + `nixfmt`) with no git submodules or Boost dependency.
 
-The following subsections describe the relevant api, classes, and implementation designs in roughly the order that they would be used or invoked to begin constructing a neural network for modeling a given ML problem.
-1. Define the data handler, import training and testing data
-2. Define the layer types (activation, fully connected, etc...) to be used in the neural network
-3. Define an initializer scheme to seed the network layers
-4. Define a network that glues together data, layers, and an initializer
-5. Define an optimizer that performs some sort of gradient descent
-6. Define a network trainer that glues together the network an optimizer
-7. Use the network trainer to train the network
-8. Serialize/save the network or use it to perform predictions
-9. De-serialize/load the network to re-train to to perform predictions at a later time
+```bash
+# Build libraries, examples, and run the full GoogleTest/CTest suite
+nix build
 
-### Data Types and Numeric Precision Controls
-Data types and numeric precision are controlled by the `NumericTraits` class which is templated on a fundamental data type (usually a POD type) such as float or double. Most classes take a `NumericTraitsType` template parameter which is intended to alias working data types. NNet may be extended to more complex data types by providing an overload or specialization to the `NumericTraits` template struct. 
+# Run all flake checks (build + tests + formatting verification)
+nix flake check
 
-### Data Handlers
-Prior to training, all neural nets need some way to import training and testing data. Data import is handled by a `BaseDataHandler` class template that is parameterized on input and target data types
-```c++
-template< typename InputDataType, 
-          typename TargetDataType >
-class BaseDataHandler
+# Enter the C++20 development shell
+nix develop
+
+# Format all C++ and Nix files
+nix fmt
+
+# Run the standalone synthetic regression example
+./result/bin/nnet-regression --synthetic
 ```
-For most use cases it is general enough to template on a pseudo-vector type e.g. `using InputDataType = Eigen::VectorXd`, that can adequately capture testing and training `(input,target)` pairs. The `BaseDataHandler` internalizes this pair as an element of an `std::vector< std::pair >`. Derived classes must implement a `loadData()` member function that populates testing and training data as a container `std::pair` of inputs and targets.
 
-### Layers
-This library currently only supports computations on fully connected layers and activation layers. Layers are templated on numeric type.
+### Building with CMake
 
-#### Fully Connected Layers
-Fully connected layers are the main currency by which information propagates through the network. 
-```c++
-template< typename NumericTraitsType >
-class FullyConnectedLayer
-	: public TrainableLayer< NumericTraitsType >
-```
-Fully connected layers are constructed by specifying the number of inputs, outputs, and layer type
-```c++
-std::make_shared< FullyConnectedLayerType >( 30, 20, LayerType::HIDDEN );
-```
-Fully connected layers are trainable layers, notably different from activation layers. This distinction is used during training via dynamic dispatch i.e. downcasting to the derived class. Fully connected layers store input, output, and weight matrix data members as well as associated gradient information.
+Outside Nix, you need:
+- A C++20 compiler (Clang or GCC)
+- CMake >= 3.20
+- Eigen >= 3.4
+- `nlohmann/json` >= 3.11
+- GoogleTest (when `NNET_BUILD_TESTS=ON`, the default)
 
-#### Activation Layers
-Activation layers take inputs and produce a (usually) non-linear output. They are templated on numeric type and activation function type
-```c++
-template< typename NumericTraitsType,
-          template < typename > class ActFun >
-class ActivationLayer
-	: public BaseLayer< NumericTraitsType >
+```bash
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+ctest --test-dir build --output-on-failure
 ```
-The activation function `ActFun` is a template class with one parameter, in this case numeric type. The following activation functions are currently supported,
-- Identity
-- Logistic
-- TanH
-- ArcTan
-- ReLU
-- PReLu
-- ELU
-- SoftMax
-- LogSoftMax
 
-Activation layers are constructed by specifying the number of inputs and outputs (the example constructor assumes |inputs| == |outputs|),
-```c++
-using ActLayerType = ActivationLayer< NumericTraitsType, ArcTanActivation >;
-std::make_shared< ActLayerType >( 30 );
+---
+
+## Architecture & API
+
+All library symbols live in `namespace nnet` (with utilities in `nnet::utils` and low-level Safetensors I/O in `nnet::safetensors`). Complete end-to-end usage is shown in [tests/regression/regression-test.cpp](./tests/regression/regression-test.cpp) and [tests/mnist/mnist-test.cpp](./tests/mnist/mnist-test.cpp).
+
+### Numeric Traits & C++20 Concepts
+
+Precision and linear-algebra types are selected via `NumericTraits<T>` ([source/utils/numeric-traits.hpp](./source/utils/numeric-traits.hpp)), constrained by the `FloatingScalar` and `NumericTraitsLike` concepts in [source/utils/concepts.hpp](./source/utils/concepts.hpp):
+
+```cpp
+using Traits = nnet::DoubleTraits; // or nnet::FloatTraits / nnet::NumericTraits<double>
 ```
+
+Compile-time policies are explicitly checked with C++20 concepts (`ActivationPolicy`, `LossPolicy`, `WeightInitializer`, `RandomEngineLike`) and `static_assert`ed on every built-in policy.
+
+### Layers & Uniform Parameter Views
+
+All layers inherit `nnet::BaseLayer<NumericTraitsType>` ([source/nnet/layers/base-layer.hpp](./source/nnet/layers/base-layer.hpp)) and operate on column-major Eigen batches of shape `(numFeatures x batchSize)`:
+
+- `predict(input) const` — stateless batched inference (does not mutate caches).
+- `forward(input)` — batched forward pass caching quantities required for backpropagation.
+- `backward(upstreamDelta)` — computes input sensitivity and accumulates parameter gradients.
+- `parameters()` / `constParameters()` — returns zero-copy `ParameterView` descriptors ([source/nnet/layers/parameter-view.hpp](./source/nnet/layers/parameter-view.hpp)) tagged with `ParamKind` (`WEIGHT`, `BIAS`, `ACTIVATION_PARAM`), so optimizers, initializers, and checkpointing operate uniformly without downcasting layers.
+
+#### Fully Connected Layer
+
+`nnet::FullyConnectedLayer<Traits>` ([source/nnet/layers/fully-connected-layer.hpp](./source/nnet/layers/fully-connected-layer.hpp)) computes $Y = W X + b$ with separate weight matrix $W \in \mathbb{R}^{d_{\text{out}} \times d_{\text{in}}}$ and bias vector $b \in \mathbb{R}^{d_{\text{out}}}$ (matching PyTorch's `nn.Linear` layout and ensuring weight decay skips biases).
+
+```cpp
+net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(784, 300, nnet::LayerType::INPUT);
+```
+
+### Activation Layers
+
+`nnet::ActivationLayer<Traits, ActFun>` ([source/nnet/layers/activation-layer.hpp](./source/nnet/layers/activation-layer.hpp)) wraps any `ActivationPolicy`-compliant functor. Built-in activations:
+
+| Activation | Class | Notes |
+|---|---|---|
+| Identity | `IdentityActivation` | $f(x) = x$ |
+| Logistic (Sigmoid) | `LogisticActivation` | Overflow-safe piecewise evaluation |
+| Hyperbolic Tangent | `TanHActivation` | $\tanh(x)$ |
+| ArcTan | `ArcTanActivation` | $\arctan(x)$ |
+| ReLU | `ReLUActivation` | Vectorized, exact input-sign backward mask |
+| LeakyReLU | `LeakyReLUActivation(alpha)` | Fixed negative slope $\alpha \ge 0$ (default `0.01`) |
+| PReLU | `PReLUActivation(alpha)` | **Trainable** negative slope $\alpha$ exposed via `ParameterView` |
+| ELU | `ELUActivation(alpha)` | Overflow-safe negative branch, $\alpha \ge 0$ (default `1.0`) |
+| GELU | `GELUActivation` | Exact $\frac{1}{2}x(1 + \operatorname{erf}(x/\sqrt{2}))$ and derivative |
+| SoftMax | `SoftMaxActivation` | Max-shifted stable forward + $O(d \cdot B)$ VJP |
+| LogSoftMax | `LogSoftMaxActivation` | Max-shifted stable forward + general exact VJP |
+
+### Loss Functions
+
+All loss policies ([source/nnet/loss/loss-function.hpp](./source/nnet/loss/loss-function.hpp)) satisfy `LossPolicy` and return the exact mean loss over a batch together with its exact derivative $\partial L / \partial Y$:
+
+- `MSELoss`: $\frac{1}{2B}\|Y - T\|_F^2$
+- `BinaryCrossEntropyLoss`: $-\frac{1}{B}\sum [T \log p + (1 - T)\log(1 - p)]$ (clamped away from 0 and 1)
+- `CrossEntropyLoss`: $-\frac{1}{B}\sum T \log p$ (clamped away from 0)
+- `LogCrossEntropyLoss`: $-\frac{1}{B}\sum T \odot Y$ (for `LogSoftMax` log-probabilities)
 
 ### Initializers
-An initializer must be declared and used to initialize all weights in each layer of the neural network. Currently three initializers are implemented
-- Gauss ( weight matrix elements initialized by sampling random normal N(0,1) variable )
-```c++
-template< typename NumericTraitsType >
-class GaussInitializer
-	: public BaseInitializer< NumericTraitsType >
-```
-- Glorot ( weight matrix elements by sampling a random normal N(0, 2/( inputs + outputs) ) variable )
-```c++
-template< typename NumericTraitsType >
-class GlorotInitializer
-	: public BaseInitializer< NumericTraitsType >
-```
-- He ( weight matrix elements initialized by sampling a random normal N(0,2/outputs) variable )
-```c++
-template< typename NumericTraitsType >
-class HeInitializer
-	: public BaseInitializer< NumericTraitsType >
-```
-Initializers are applied to each trainable layer in a network to initialize weight matrices via different strategies. Weights are initialized according by sampling various distributions usually parameterized by layer input or output size.
 
-### Network
-The neural network class is templated on data type and the initializer type e.g.
-```c++
-using InitializerType = GlorotInitializer< NumericTraitsType >;
-using NetworkType = NeuralNetwork< NumericTraitsType, InitializerType >;
+Weight initializers ([source/nnet/initializers/weight-initializer.hpp](./source/nnet/initializers/weight-initializer.hpp)) support both entropy-seeded and deterministic `uint64_t` seed construction:
+
+- `GaussInitializer(seed, mean, stdDev)` — $\mathcal{N}(\mu, \sigma^2)$
+- `GlorotInitializer(seed)` — Xavier normal, $\mathcal{N}\!\left(0,\, \sqrt{2 / (n_{\text{in}} + n_{\text{out}})}^2\right)$
+- `HeInitializer(seed)` — Kaiming normal, $\mathcal{N}\!\left(0,\, \sqrt{2 / n_{\text{in}}}^2\right)$
+- `ZeroInitializer` — all zeros (useful for deterministic tests)
+
+Calling `net.initialize(initializer)` initializes `WEIGHT` parameters via the initializer, zeroes `BIAS` vectors, and preserves `ACTIVATION_PARAM` defaults (such as `PReLU`'s initial $\alpha$).
+
+### NeuralNetwork
+
+`nnet::NeuralNetwork<Traits>` ([source/nnet/networks/neural-network.hpp](./source/nnet/networks/neural-network.hpp)) uniquely owns its layers, strictly validates adjacent layer dimensions on `addLayer`/`emplaceLayer`, and supports direct stateless inference without needing a trainer or optimizer:
+
+```cpp
+using Traits = nnet::DoubleTraits;
+
+nnet::NeuralNetwork<Traits> net;
+net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(2, 16, nnet::LayerType::INPUT);
+net.emplaceLayer<nnet::ActivationLayer<Traits, nnet::ReLUActivation>>(16);
+net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(16, 3, nnet::LayerType::OUTPUT);
+net.emplaceLayer<nnet::ActivationLayer<Traits, nnet::LogSoftMaxActivation>>(3);
+
+nnet::HeInitializer<Traits> init(42ULL);
+net.initialize(init);
+
+// Stateless inference works on either a single VectorXd or a batched MatrixXd
+Traits::VectorXType singlePred = net.predict(sampleVec);
+Traits::MatrixXType batchPred  = net.predict(batchMat);
 ```
-Layers may then be added to the network. An efficient way to do this is via `std::make_shared` leveraging single heap-allocation of of the layer and shared pointer control block over the std::shared_ptr constructor. For regression analysis a simple neural network may be constructed as,
-```c++
-NetworkType nnet( initializer );
-nnet.addLayer( std::make_shared< FullyConnectedLayerType >( 1, 30, LayerType::INPUT ) );
-nnet.addLayer( std::make_shared< ActLayerType >( 30 ) );
-nnet.addLayer( std::make_shared< FullyConnectedLayerType >( 30, 20, LayerType::HIDDEN ) );
-nnet.addLayer( std::make_shared< ActLayerType >( 20 ) );
-nnet.addLayer( std::make_shared< FullyConnectedLayerType >( 20, 10, LayerType::HIDDEN ) );
-nnet.addLayer( std::make_shared< ActLayerType >( 10 ) );
-nnet.addLayer( std::make_shared< FullyConnectedLayerType >( 10, 1, LayerType::HIDDEN ) );
-nnet.finalize( );
-```
-This example network takes a single input (e.g. a x-value), and feeds it into 30 different nodes in the input layer. These 30 outputs are fed into a nonlinear activation layer and then a hidden layer which collapses the outputs to 20. These 20 outputs are fed into a combination of activation layers and hidden layers until the last layer where the output is collapsed to 1 (e.g. the y-value prediction). After the layers have been arranged, the network calls the member function `nnet.finalize()` which initializes the weight matrix elements using the supplied initializer and sets the bias weights to zero.
 
 ### Optimizers
-Optimizers are classes which provide update rules for weight matrices. This library implements the following optimizers,
-- Stochastic Gradient Descent (SGD)
-```c++
-template< typename NetworkType >
-class SGDOptimizer
-	: public BaseOptimizer< NetworkType >
-```
-#### Optimizers with Momentum
-- SGD with Momentum
-```c++
-template< typename NetworkType >
-class MomentumOptimizer
-	: public BaseOptimizer< NetworkType >
-```
-- Nesterov Accelerated Graident (NAG) Descent
-```c++
-template< typename NetworkType >
-class NesterovMomentumOptimizer
-	: public BaseOptimizer< NetworkType >
-```
-Optimizers with momentum typically apply an interim update
-```c++
-void applyInterimUpdate( ) override {
-	auto v_iter = mWeightGradMatSaves.begin( );
-		for ( auto& layerPtr : this -> getTrainableLayers( ) ) {
-			auto& weightMat = layerPtr -> getWeightMat( );
-			weightMat = weightMat - mMomentum * ( *v_iter );
-			++v_iter;
-		}
-}
-```
-that corrects a trainable layer's weight matrix with a previous gradient computation.
 
-#### Optimizers with Adaptive Learning Rates
-- AdaGrad (Adaptive Gradient)
-```c++
-template< typename NetworkType >
-class AdaGradOptimizer
-	: public BaseOptimizer< NetworkType >
-```
-- RMSProp (Root Mean Square Propagation)
-```c++
-template< typename NetworkType >
-class RMSPropOptimizer
-	: public BaseOptimizer< NetworkType >
-```
-#### Optimizers with Momentum and Adaptive Learning Rates
-- RMSProp with NAG
-```c++
-template< typename NetworkType >
-class RMSPropNestMomOptimizer
-	: public BaseOptimizer< NetworkType >
-```
-All optimizers must implement `BaseOptimizer< NetworkType >::applyWeightUpdate( std::size_t batchSize )`. This pure virtual function implements methods to update weights matrices that are stored in trainable layers.
+All optimizers inherit `nnet::BaseOptimizer<Traits>` ([source/nnet/optimizers/base-optimizer.hpp](./source/nnet/optimizers/base-optimizer.hpp), [source/nnet/optimizers/optimizers.hpp](./source/nnet/optimizers/optimizers.hpp)), key internal state buffers by canonical parameter name (`"layer.0.weight"`, `"layer.0.bias"`, ...), and support `stateDict()` / `loadStateDict()` for checkpointing:
 
-### Network Trainer
-The network trainer class may be used to train a neural network. A network trainer combines the neural network with an optimizer, a loss function, and a data handler. A neural network is trained by running training samples through the following three steps,
-1. forward computation (matrix vector products)
-2. loss computation
-3. backward computation (error propagation)
+- `SGDOptimizer(lr, weightDecay)` — SGD with optional L2 weight decay (`WEIGHT` params only)
+- `MomentumOptimizer(lr, momentum, weightDecay)` — Polyak momentum
+- `NesterovMomentumOptimizer(lr, momentum, weightDecay)` — Sutskever/Goodfellow NAG with RAII `StepScope` rollback on exceptions
+- `AdaGradOptimizer(lr, eps)` — Adaptive per-parameter gradient accumulation
+- `RMSPropOptimizer(lr, decayRate, eps)` — Exponentially decaying squared-gradient scaling
+- `RMSPropNestMomOptimizer(lr, momentum, decayRate, eps)` — RMSProp with exception-safe Nesterov lookahead
+- `AdamOptimizer(lr, beta1, beta2, eps, weightDecay)` — Bias-corrected Adam, or **AdamW** with decoupled weight decay when `weightDecay > 0`
 
-These three steps are shown in the single sample compute function `runSingleSample` that operates on a single training sample with an associated input and target,
-```c++
-NumericType runSingleSample( VectorXType const& inputVec,
-                             VectorXType const& targetVec ) {
-	computeForward( inputVec );
-	auto [loss, gradLoss] = computeLoss( getNetwork( ).getLastOutput( ), targetVec );
-	// std::cout << "Single Sample Loss: " << loss << std::endl;
-	computeBackward( gradLoss );
-	return loss;
-}
-```
-The functions `computeForward` and `computeBackward` operate sequentially on each layer in the network and return single sample loss metric. The network trainer class provides methods to perform batch training
-```c++
-template< typename IterType, typename ActionType >
-void for_each_batch( IterType begin, IterType end, std::size_t batchSize, ActionType&& action )
-``` 
-And training over an entire epoch (with randomly shuffled data),
-```c++
-NumericType trainEpoch( std::size_t batchSize )
+### Training: Epoch & Online Learning
+
+`nnet::NetworkTrainer<Traits, LossFun>` ([source/nnet/networks/network-trainer.hpp](./source/nnet/networks/network-trainer.hpp)) is decoupled from data handlers, file I/O, and console output, supporting both epoch loops and incremental online updates:
+
+```cpp
+nnet::AdamOptimizer<Traits> opt(0.01);
+nnet::NetworkTrainer<Traits, nnet::MSELoss> trainer(net, opt);
+
+// Online / incremental learning on newly arriving batches or single samples
+double batchLoss  = trainer.trainBatch(xBatch, yBatch);
+double sampleLoss = trainer.trainSample(xVec, yVec);
+
+// Full shuffled epoch with exact sample-weighted mean loss and optional progress callback
+std::mt19937 rng(42U);
+double epochLoss = trainer.trainEpoch(dataset, /*batchSize=*/32, rng);
 ```
 
-## Network Training
-After the training data, testing data, and network have been specified, the network may be trained by calling the member function over an epoch loop
-```c++
-NetworkTrainer< NetworkType, OptimizerType, MSELossFuction, DataHandlerType >::trainEpoch( batch_size )
-```
-Some of the supplied examples [tests/minst/minst-test.cpp](./tests/minst/minst-test.cpp) use `computeAccuracy( ... )` and `computePrediction( ... )` lambda functions to update the user with accuracy and prediction measurements after each epoch c.f.
-```c++
-// Train the network
-std::ofstream OFS_LC( "learning-curves-minst.txt" );
-OFS_LC << "#Epoch Training Validation Testing" << std::endl;
-std::size_t num_epochs = 32, batch_size = 64;
-for ( std::size_t epoch = 1; epoch <= num_epochs; ++epoch ) {
-	// train a single epoch with given batch_size
-	networkTrainer.trainEpoch( batch_size );
-	// training accuracy
-	double train_acc = computeAccuracy( networkTrainer, dataHandler.getTrainingData(), "Training accuracy = ", std::cout );
-	// validation acuracy
-	double valid_acc = 0;
-	// testing accuracy
-	double test_acc = computeAccuracy( networkTrainer, dataHandler.getTestingData(), "Testing accuracy = ", std::cout );
-	// save learning curve data
-	OFS_LC << epoch << " " << train_acc << " " << valid_acc << " " << test_acc << std::endl;
-}
-OFS_LC.close();
-```
+### Data Handlers
 
-## Serialization, Saving, and Loading
-For a neural network library to be useful, one must be able to save/serialize and load/de-serialize the network's state. Obviously, if a network's trained state can not be saved then all future prediction power is lost after program execution completes. A major requirement for me to release NNet was to have a working save/load serialization scheme. I wanted the library to be useful in the sense that it could be used in the following real world ML work flow,
+- `RegressionDataHandler<Traits>(inputDim, targetDim)` ([source/nnet/data-handlers/data-handlers.hpp](./source/nnet/data-handlers/data-handlers.hpp)) — loads delimited training and optional testing splits with comment/blank skipping and column-count validation.
+- `MNISTDataHandler<Traits>` — endian-safe IDX3/IDX1 binary parser with bounds validation and `[0, 1]` pixel normalization enabled by default.
 
-1. Train a network on real world data
-2. Save the results to file
-3. Load the data from file
-4. Make predictions on newly acquired data by running a forward pass.
+---
 
-Serialization in NNet is currently implemented using `boost::serialization`. A network may be serialized or de-serialized from a `NetworkTrainer` object using the member functions
-```c++
-bool NetworkTrainer< NetworkType, OptimizerType, MSELossFuction, DataHandlerType >::saveNetwork( std::string const& file_path )
-bool NetworkTrainer< NetworkType, OptimizerType, MSELossFuction, DataHandlerType >::loadNetwork( std::string const& file_path )
-```
-Both text and binary archive types are currently supported. Archive type is deduced based on the `file_path` extension e.g. .txt or .bin.
+## Checkpointing & Safetensors Interoperability
 
-The implementation details of serialization are complex due to the inheritance hierarchy trees, different layer types, and need to serialize all data containers (e.g. Eigen vectors). For more details see the examples found in the [tests](./tests) directory and the specific test `TEST( Serialization, NeuralNetwork )` in [tests/gtests/test.cpp](./tests/gtests/test.cpp).
+NNet replaces Boost.Serialization with a spec-compliant **Safetensors** implementation ([source/nnet/serialization/safetensors.hpp](./source/nnet/serialization/safetensors.hpp), [source/nnet/serialization/checkpoint.hpp](./source/nnet/serialization/checkpoint.hpp)) and an extensible `LayerFactory` ([source/nnet/serialization/layer-factory.hpp](./source/nnet/serialization/layer-factory.hpp)) storing an 8-byte little-endian header length, UTF-8 JSON tensor index + `__metadata__`, and contiguous row-major IEEE-754 little-endian tensor bytes (`F32` or `F64`).
 
-## Todo List
-- Implement different neural net architectures
-	- CNN
-	- GANs
-   	- RNN
-		- LSTM
-		- autoencoder
-- Implement weight regularization
-- Review existing design and implement better design patterns
-- Attempt time series prediction
-- Implement exception handling with try catch error handling
-- Develop training accuracy and testing accuracy outputs and plotting capabilities
-	- confusion matrix for minst
-- Format network info printer as table
-	- integrate fmtlib as a submodule
-- ~~Finish developing network serialization~~
-	- ~~Saving and loading~~
-	- ~~Serialize/save~~
-	- ~~Deserialize/load~~
-- Generate additional example docs
-	- Produce training and testing accuracy plot
-- Check library files and structure
-	- Organize tests folder, which data to serialize for examples?
-- ~~Release first project version~~
-- Implement training with CUDA and or parallelize
-- Qt window for live display outputs
+1. **Inference Model Checkpoints** (declarative architecture + named weights/biases/activation params):
+   ```cpp
+   nnet::saveModel(net, "model.safetensors");
+   auto loaded = nnet::loadModel<Traits>("model.safetensors");
+   auto pred = loaded.predict(x);
+   ```
+
+2. **Full Training Checkpoints** (model architecture + weights **plus** optimizer velocities, adaptive moments, and step counter for seamless resumable or online learning):
+   ```cpp
+   nnet::saveCheckpoint(net, opt, "checkpoint.safetensors", {{"epoch", "10"}});
+
+   nnet::AdamOptimizer<Traits> resumedOpt(0.001);
+   auto resumedNet = nnet::loadCheckpointModel<Traits>("checkpoint.safetensors", resumedOpt);
+   ```
+
+3. **Python / PyTorch Interoperability:** Saved files follow the standard Safetensors format and PyTorch `[out_features, in_features]` row-major tensor layout, so they can be inspected or loaded directly from Python:
+   ```python
+   from safetensors import safe_open
+   with safe_open("model.safetensors", framework="numpy") as f:
+       print(f.metadata())
+       w0 = f.get_tensor("layer.0.weight")  # shape: (out_features, in_features)
+   ```
+
+---
+
+## Testing & Numerical Verification
+
+The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 38 tests via `ctest` and `nix flake check`:
+
+- [test_activations.cpp](./tests/gtest/test_activations.cpp) — central finite-difference VJP checks for all 11 activations, `PReLU` $\partial L / \partial \alpha$ gradient check, and extreme-value overflow stability.
+- [test_losses.cpp](./tests/gtest/test_losses.cpp) — finite-difference gradient checks and boundary-clamping safety for all 4 loss functions.
+- [test_layers_and_init.cpp](./tests/gtest/test_layers_and_init.cpp) — `FullyConnectedLayer` and deep multi-layer end-to-end finite-difference checks over all parameters and inputs, plus Glorot/He statistical variance verification.
+- [test_optimizers.cpp](./tests/gtest/test_optimizers.cpp) — exact 2-step analytical checks for all 7 optimizers, AdamW bias exclusion, and Nesterov RAII exception rollback.
+- [test_training_and_convergence.cpp](./tests/gtest/test_training_and_convergence.cpp) — deterministic linear regression, XOR, 3-class `ReLU` + `LogSoftMax`, trainable `PReLU` slope recovery, exact epoch averaging, online `trainSample`, and `ProgressBar` safety.
+- [test_safetensors.cpp](./tests/gtest/test_safetensors.cpp) — raw Safetensors wire-format byte check, `F32`/`F64` round-trips, bitwise-identical mid-training resume for AdamW & Nesterov, and corrupt-file rejection.
+- [test_data_handlers.cpp](./tests/gtest/test_data_handlers.cpp) — CSV regression and synthetic MNIST IDX3/IDX1 binary parsing tests.
+
+---
+
+## Roadmap
+
+- Completed in v2.0:
+  - ~~Modernize to C++20 concepts, batched Eigen operations, and `ParameterView`~~
+  - ~~Reproducible Nix flake (`flake.nix` + `package.nix`) and target-based CMake~~
+  - ~~Safetensors model and stateful optimizer checkpointing (resumable / online training)~~
+  - ~~Adam / AdamW and bias-excluded weight regularization~~
+  - ~~Comprehensive exception handling and numerical finite-difference test suite~~
+- Planned:
+  - Additional layers: Dropout, LayerNorm, BatchNorm, Conv2D
+  - Learning-rate schedulers (cosine annealing, warmup, step decay)
+  - Sequence / generative architectures (RNN/LSTM, Autoencoders, Attention)
+  - Parallel / GPU backend acceleration (OpenMP / CUDA)
+  - Evaluation utilities (confusion matrix, learning-curve export)

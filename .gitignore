@@ -1,3 +1,7 @@
 /build
+/build-*
 /bin
 /lib
+/result
+/result-*
+compile_commands.json

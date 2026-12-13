@@ -1,55 +1,41 @@
-#ifndef PROGRESS_BAR_HPP
-#define PROGRESS_BAR_HPP
+#pragma once
 
-// System includes --------------------
+#include <cstddef>
+#include <iostream>
 #include <string>
+#include <string_view>
 
-namespace NNet::Utils { // begin NNet::Utils
-	/**
-	 *ProgressBar is a RAII class that implements console indicators/graphics
-	 *for monitoring the progress during exection of a loop.
-	 */
-	class ProgressBar {
-	public: 	// public typedefs
+namespace nnet::utils {
 
-	private: 	// private typedefs
+/**
+ * RAII console progress indicator for monitoring loop execution.
+ */
+class ProgressBar {
+  public:
+    ProgressBar() = default;
+    explicit ProgressBar(std::size_t numIterations, std::string_view initialMessage = "", std::ostream& os = std::cout);
 
-	public: 	//public member functions
-		ProgressBar() = default;
-		explicit ProgressBar( unsigned int numIterations, std::string const& initialMessage = "" );
+    ProgressBar(ProgressBar const&) = delete;
+    ProgressBar(ProgressBar&&) = delete;
+    ProgressBar& operator=(ProgressBar const&) = delete;
+    ProgressBar& operator=(ProgressBar&&) = delete;
+    ~ProgressBar() noexcept;
 
-		// Explicitly make non copyable and non moveable even though the
-		// move constructor and move assignment would not be generated
-		ProgressBar( ProgressBar const& other ) = delete;
-		ProgressBar( ProgressBar && other ) = delete;
-		ProgressBar& operator=( ProgressBar const& rhs ) = delete;
-		ProgressBar& operator=( ProgressBar&& rhs ) = delete;
-		~ProgressBar();
+    void endProgressBar() noexcept;
+    void printNewMessage(std::string_view message);
+    void updateLastPrintedMessage(std::string_view message);
+    void operator++();
 
-		/// Restores the positoin of the cursor to the end of the output
-		/// Invoked when the on destruction.
-		void endProgressBar();
+    [[nodiscard]] bool isEnded() const noexcept { return mEnded; }
 
-		/// Print new message
-		void printNewMessage( std::string const& message );
+  private:
+    [[nodiscard]] unsigned int computePercentage() const noexcept;
 
-		/// Print a message on top of the last printed message
-		void updateLastPrintedMessage( std::string const& message );
+    std::size_t mTotalIterations{0};
+    std::size_t mNumberOfTicks{0};
+    bool mEnded{true};
+    std::size_t mLengthOfLastPrintedMessage{0};
+    std::ostream* mOut{&std::cout};
+};
 
-		/// Overloaded prefix operator, indicates new iteration
-		void operator++();
-
-	private: 	//private member functions
-
-	public: 	//public data members
-
-	private: 	//private data members
-		unsigned int mTotalIterations;
-		unsigned int mNumberOfTicks;
-		bool mEnded;
-		size_t mLengthOfLastPrintedMessage;
-	}; // end of class ProgressBar
-
-} // end NNet::Utils
-
-#endif // PROGRESS_BAR_HPP
+} // namespace nnet::utils

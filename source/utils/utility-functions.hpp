@@ -1,26 +1,30 @@
-#ifndef UTILITY_FUNCTIONS_HPP
-#define UTILITY_FUNCTIONS_HPP
+#pragma once
 
-// System includes --------------------
-#include <vector>
+#include <sstream>
 #include <string>
-#include <iostream>
+#include <string_view>
+#include <vector>
 
-// Own includes --------------------
-#include "numeric-traits.hpp"
+namespace nnet::utils {
 
-namespace NNet::Utils { // begin NNet::Utils
+[[nodiscard]] inline std::vector<std::string> split(std::string_view input, char delimiter) {
+    std::vector<std::string> tokens;
+    std::string token;
+    std::istringstream tokenStream{std::string(input)};
+    while (std::getline(tokenStream, token, delimiter)) {
+        tokens.emplace_back(std::move(token));
+    }
+    return tokens;
+}
 
-	std::vector< std::string > split( std::string const& s, char delimiter ) {
-		std::vector<std::string> tokens;
-		std::string token;
-		std::istringstream tokenStream( s );
-		while( std::getline( tokenStream, token, delimiter ) ) {
-			tokens.emplace_back( token );
-		}
-		return tokens;
-	}
+[[nodiscard]] inline std::string trim(std::string_view input) {
+    constexpr std::string_view whitespace = " \t\r\n";
+    const auto first = input.find_first_not_of(whitespace);
+    if (first == std::string_view::npos) {
+        return {};
+    }
+    const auto last = input.find_last_not_of(whitespace);
+    return std::string(input.substr(first, last - first + 1));
+}
 
-} // end NNet::Utils
-
-#endif // UTILITY_FUNCTIONS_HPP
+} // namespace nnet::utils

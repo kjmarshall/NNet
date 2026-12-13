@@ -1,387 +1,569 @@
-#ifndef OPTIMIZERS_HPP
-#define OPTIMIZERS_HPP
+#pragma once
 
-// Eigen includes --------------------
-#include <Eigen/Dense>
-
-// Own includes --------------------
 #include "optimizers/base-optimizer.hpp"
+#include "utils/concepts.hpp"
 
-namespace NNet { // begin NNet
+#include <cmath>
+#include <cstdint>
+#include <nlohmann/json.hpp>
+#include <stdexcept>
+#include <string>
 
-	/**
-	 *SGDOptimizer.
-	 */
-	template< typename NetworkType >
-	class SGDOptimizer
-		: public BaseOptimizer< NetworkType > {
-	public: 	// public typedefs
-		using NumericType = typename NetworkType::NumericType;
-		using VectorXType = typename NetworkType::VectorXType;
-		using MatrixXType = typename NetworkType::MatrixXType;
+namespace nnet {
 
-	private: 	// private typedefs
+/**
+ * Stochastic Gradient Descent with optional L2 weight decay (applied to WEIGHT params only).
+ */
+template <NumericTraitsLike NumericTraitsType = DoubleTraits>
+class SGDOptimizer final : public BaseOptimizer<NumericTraitsType> {
+  public:
+    using Base = BaseOptimizer<NumericTraitsType>;
+    using NumericType = typename Base::NumericType;
+    using MatrixXType = typename Base::MatrixXType;
+    using NetworkType = typename Base::NetworkType;
+    using StateDict = typename Base::StateDict;
 
-	public: 	//public member functions
-		SGDOptimizer( ) = delete;
-		explicit SGDOptimizer( NetworkType& network, NumericType learningRate = 0.001 )
-			: BaseOptimizer< NetworkType >( network ), mLearningRate( learningRate ) {
-		}
-		SGDOptimizer( SGDOptimizer const& other ) = delete;
-		~SGDOptimizer( ) = default;
+    explicit SGDOptimizer(NumericType learningRate = NumericType{0.01}, NumericType weightDecay = NumericType{0})
+        : Base(learningRate), mWeightDecay(weightDecay) {
+        details::validateNonNegativeFinite(mWeightDecay, "weightDecay");
+    }
 
-		//get/set member functions
-		NumericType getLearningRate( ) { return mLearningRate; }
+    [[nodiscard]] std::string typeName() const override { return "sgd"; }
+    [[nodiscard]] NumericType weightDecay() const noexcept { return mWeightDecay; }
 
-		// interface
-		void applyWeightUpdate( std::size_t batchSize ) override {
-			for ( auto& layerPtr : this -> getTrainableLayers( ) ) {
-				MatrixXType& weightMat = layerPtr -> getWeightMat( );
-				MatrixXType const& weightGradMat = layerPtr -> getWeightGradMat( );
-				auto coeff = 1.0 / static_cast< NumericType >( batchSize );
-				// std::cout << "LearningRate, coeff: " << mLearningRate << ", " << coeff << std::endl;
-				// std::cout << "WeightMat Before: " << weightMat.rows( ) << ", " << weightMat.cols( ) << std::endl
-				// 		  << weightMat << std::endl;
-				// std::cout << "WeightGradMat Before: " << std::endl
-				// 		  << weightGradMat << std::endl;
-				weightMat = weightMat - mLearningRate * coeff * weightGradMat;
-			}
-		}
-	private: 	//private member functions
+    void applyWeightUpdate(NetworkType& network) override {
+        this->incrementStep();
+        const NumericType lr = this->learningRate();
+        for (auto& param : network.namedParameters()) {
+            if (mWeightDecay > NumericType{0} && param.kind == ParamKind::WEIGHT) {
+                param.value -= lr * (param.grad + (mWeightDecay * param.value));
+            } else {
+                param.value -= lr * param.grad;
+            }
+        }
+    }
 
-	public: 	//public data members
+    [[nodiscard]] nlohmann::json metadata() const override {
+        auto meta = Base::metadata();
+        meta["weight_decay"] = mWeightDecay;
+        return meta;
+    }
 
-	private: 	//private data members
-		NumericType mLearningRate;
+    void loadStateDict(StateDict const& /*state*/, nlohmann::json const& meta) override {
+        auto [newStep, newLr] = this->parseBaseMetadata(meta);
+        const NumericType newWd =
+            meta.contains("weight_decay") ? meta.at("weight_decay").get<NumericType>() : mWeightDecay;
+        details::validateNonNegativeFinite(newWd, "weightDecay");
 
-	}; // end of class SGDOptimizer
+        this->setStepCount(newStep);
+        this->setLearningRateUnchecked(newLr);
+        mWeightDecay = newWd;
+    }
 
-    /**
-	 *MomentumOptimizer.
-	 */
-	template< typename NetworkType >
-	class MomentumOptimizer
-		: public BaseOptimizer< NetworkType > {
-	public: 	// public typedefs
-		using NumericType = typename NetworkType::NumericType;
-		using VectorXType = typename NetworkType::VectorXType;
-		using MatrixXType = typename NetworkType::MatrixXType;
+  private:
+    NumericType mWeightDecay;
+};
 
-	private: 	// private typedefs
+/**
+ * Polyak momentum SGD:
+ *   v_{t+1} = mu * v_t - lr * g_t
+ *   theta_{t+1} = theta_t + v_{t+1}
+ */
+template <NumericTraitsLike NumericTraitsType = DoubleTraits>
+class MomentumOptimizer final : public BaseOptimizer<NumericTraitsType> {
+  public:
+    using Base = BaseOptimizer<NumericTraitsType>;
+    using NumericType = typename Base::NumericType;
+    using MatrixXType = typename Base::MatrixXType;
+    using NetworkType = typename Base::NetworkType;
+    using StateDict = typename Base::StateDict;
 
-	public: 	//public member functions
-		MomentumOptimizer( ) = delete;
-		explicit MomentumOptimizer( NetworkType& network, NumericType learningRate = 0.001, NumericType momentum = 0.9 )
-			: BaseOptimizer< NetworkType >( network ), mLearningRate( learningRate ), mMomentum( momentum ) {
-			for ( auto const& layer : this -> getTrainableLayers( ) ) {
-				MatrixXType const& weightGradMat = layer -> getWeightGradMat( );
-				auto numRows = weightGradMat.rows( );
-				auto numCols = weightGradMat.cols( );
-				MatrixXType mat( numRows, numCols );
-				mat.setZero( );
-				mWeightGradMatSaves.emplace_back( mat );
-			}
-		}
-		MomentumOptimizer( MomentumOptimizer const& other ) = delete;
-		~MomentumOptimizer( ) = default;
+    explicit MomentumOptimizer(NumericType learningRate = NumericType{0.01}, NumericType momentum = NumericType{0.9},
+                               NumericType weightDecay = NumericType{0})
+        : Base(learningRate), mMomentum(momentum), mWeightDecay(weightDecay) {
+        details::validateUnitInterval(mMomentum, "momentum");
+        details::validateNonNegativeFinite(mWeightDecay, "weightDecay");
+    }
 
-		//get/set member functions
-		NumericType getLearningRate( ) const { return mLearningRate; }
-		void setLearningRate( NumericType learningRate ) { mLearningRate = learningRate; }
-		NumericType getMomentum( ) const { return mMomentum; }
-		void setMomentum( NumericType momentum ) { mMomentum = momentum; }
+    [[nodiscard]] std::string typeName() const override { return "momentum"; }
+    [[nodiscard]] NumericType momentum() const noexcept { return mMomentum; }
+    void setMomentum(NumericType mu) {
+        details::validateUnitInterval(mu, "momentum");
+        mMomentum = mu;
+    }
 
-		// interface
-		void applyWeightUpdate( std::size_t batchSize ) override {
-			auto v_iter = mWeightGradMatSaves.begin( );
-			for ( auto& layerPtr : this -> getTrainableLayers( ) ) {
-				MatrixXType& weightMat = layerPtr -> getWeightMat( );
-				MatrixXType const& weightGradMat = layerPtr -> getWeightGradMat( );
-				NumericType coeff = 1.0 / static_cast< NumericType >( batchSize );
-				// compute the velocity v_{t+1} at time t+1
-				// note that v_iter at t = 0 is zero
-				MatrixXType v = mMomentum * (*v_iter) - mLearningRate * coeff * weightGradMat;
-				*v_iter = v;
-				weightMat = weightMat + v;
-				++v_iter;
-			}
-		}
-	private: 	//private member functions
+    void applyWeightUpdate(NetworkType& network) override {
+        this->incrementStep();
+        const NumericType lr = this->learningRate();
+        for (auto& param : network.namedParameters()) {
+            auto& v = Base::getOrZeroBuffer(mVelocities, "v." + param.name, param.value.rows(), param.value.cols());
+            MatrixXType effGrad = param.grad;
+            if (mWeightDecay > NumericType{0} && param.kind == ParamKind::WEIGHT) {
+                effGrad.noalias() += mWeightDecay * param.value;
+            }
+            v = (mMomentum * v) - (lr * effGrad);
+            param.value += v;
+        }
+    }
 
-	public: 	//public data members
+    [[nodiscard]] StateDict stateDict() const override { return mVelocities; }
 
-	private: 	//private data members
-		NumericType mLearningRate, mMomentum;
-		std::vector< MatrixXType > mWeightGradMatSaves = { };
-	}; // end of class MomentumOptimizer
+    [[nodiscard]] nlohmann::json metadata() const override {
+        auto meta = Base::metadata();
+        meta["momentum"] = mMomentum;
+        meta["weight_decay"] = mWeightDecay;
+        return meta;
+    }
 
-	/**
-	 *NesterovMomentumOptimizer.
-	 */
-	template< typename NetworkType >
-	class NesterovMomentumOptimizer
-		: public BaseOptimizer< NetworkType > {
-	public: 	// public typedefs
-		using NumericType = typename NetworkType::NumericType;
-		using VectorXType = typename NetworkType::VectorXType;
-		using MatrixXType = typename NetworkType::MatrixXType;
+    void loadStateDict(StateDict const& state, nlohmann::json const& meta) override {
+        auto [newStep, newLr] = this->parseBaseMetadata(meta);
+        const NumericType newMu = meta.contains("momentum") ? meta.at("momentum").get<NumericType>() : mMomentum;
+        const NumericType newWd =
+            meta.contains("weight_decay") ? meta.at("weight_decay").get<NumericType>() : mWeightDecay;
+        details::validateUnitInterval(newMu, "momentum");
+        details::validateNonNegativeFinite(newWd, "weightDecay");
 
-	private: 	// private typedefs
+        this->setStepCount(newStep);
+        this->setLearningRateUnchecked(newLr);
+        mMomentum = newMu;
+        mWeightDecay = newWd;
+        mVelocities = state;
+    }
 
-	public: 	//public member functions
-		NesterovMomentumOptimizer( ) = delete;
-		explicit NesterovMomentumOptimizer( NetworkType& network, NumericType learningRate = 0.001, NumericType momentum = 0.9 )
-			: BaseOptimizer< NetworkType >( network ), mLearningRate( learningRate ), mMomentum( momentum ) {
-			for ( auto const& layer : this -> getTrainableLayers( ) ) {
-				MatrixXType const& weightGradMat = layer -> getWeightGradMat( );
-				auto numRows = weightGradMat.rows( );
-				auto numCols = weightGradMat.cols( );
-				MatrixXType mat( numRows, numCols );
-				mat.setZero( );
-				mWeightGradMatSaves.emplace_back( mat );
-			}
-		}
-		NesterovMomentumOptimizer( NesterovMomentumOptimizer const& other ) = delete;
-		~NesterovMomentumOptimizer( ) = default;
+  private:
+    NumericType mMomentum;
+    NumericType mWeightDecay;
+    StateDict mVelocities;
+};
 
-		//get/set member functions
-		NumericType getLearningRate( ) { return mLearningRate; }
-		void setLearningRate( NumericType learningRate ) { mLearningRate = learningRate; }
-		NumericType getMomentum( ) const { return mMomentum; }
-		void setMomentum( NumericType momentum ) { mMomentum = momentum; }
+/**
+ * Sutskever / Goodfellow Nesterov accelerated gradient:
+ *   Interim:  theta_tilde = theta_t + mu * v_t
+ *   Gradient: g_t = grad L(theta_tilde)
+ *   Update:   v_{t+1} = mu * v_t - lr * g_t
+ *             theta_{t+1} = theta_tilde - lr * g_t = theta_t + v_{t+1}
+ */
+template <NumericTraitsLike NumericTraitsType = DoubleTraits>
+class NesterovMomentumOptimizer final : public BaseOptimizer<NumericTraitsType> {
+  public:
+    using Base = BaseOptimizer<NumericTraitsType>;
+    using NumericType = typename Base::NumericType;
+    using MatrixXType = typename Base::MatrixXType;
+    using NetworkType = typename Base::NetworkType;
+    using StateDict = typename Base::StateDict;
 
-		// interface
-		void applyInterimUpdate( ) override {
-			auto v_iter = mWeightGradMatSaves.begin( );
-			for ( auto& layerPtr : this -> getTrainableLayers( ) ) {
-				MatrixXType& weightMat = layerPtr -> getWeightMat( );
-				weightMat = weightMat + mMomentum * ( *v_iter );
-				++v_iter;
-			}
-		}
-		void applyWeightUpdate( std::size_t batchSize ) override {
-			auto v_iter = mWeightGradMatSaves.begin( );
-			for ( auto& layerPtr : this -> getTrainableLayers( ) ) {
-				MatrixXType& weightMat = layerPtr -> getWeightMat( );
-				MatrixXType const& weightGradMat = layerPtr -> getWeightGradMat( );
-				NumericType coeff = 1.0 / static_cast< NumericType >( batchSize );
-				MatrixXType v = mMomentum * (*v_iter) - mLearningRate * coeff * weightGradMat;
-				*v_iter = v;
-				weightMat = weightMat - mLearningRate * coeff * weightGradMat;
-				++v_iter;
-			}
-		}
-	private: 	//private member functions
+    explicit NesterovMomentumOptimizer(NumericType learningRate = NumericType{0.01},
+                                       NumericType momentum = NumericType{0.9},
+                                       NumericType weightDecay = NumericType{0})
+        : Base(learningRate), mMomentum(momentum), mWeightDecay(weightDecay) {
+        details::validateUnitInterval(mMomentum, "momentum");
+        details::validateNonNegativeFinite(mWeightDecay, "weightDecay");
+    }
 
-	public: 	//public data members
+    [[nodiscard]] std::string typeName() const override { return "nesterov_momentum"; }
+    [[nodiscard]] NumericType momentum() const noexcept { return mMomentum; }
+    void setMomentum(NumericType mu) {
+        details::validateUnitInterval(mu, "momentum");
+        mMomentum = mu;
+    }
 
-	private: 	//private data members
-		NumericType mLearningRate, mMomentum;
-		std::vector< MatrixXType > mWeightGradMatSaves = { };
-	}; // end of class NesterovMomentumOptimizer
+    void applyInterimUpdate(NetworkType& network) override {
+        if (mInterimApplied) {
+            throw std::logic_error("NesterovMomentumOptimizer::applyInterimUpdate called while interim is active");
+        }
+        for (auto& param : network.namedParameters()) {
+            auto const it = mVelocities.find("v." + param.name);
+            if (it != mVelocities.end() && it->second.rows() == param.value.rows() &&
+                it->second.cols() == param.value.cols()) {
+                param.value += mMomentum * it->second;
+            }
+        }
+        mInterimApplied = true;
+    }
 
-	/**
-	 *AdaGradOptimizer.
-	 */
-	template< typename NetworkType >
-	class AdaGradOptimizer
-		: public BaseOptimizer< NetworkType > {
-	public: 	// public typedefs
-		using NumericType = typename NetworkType::NumericType;
-		using VectorXType = typename NetworkType::VectorXType;
-		using MatrixXType = typename NetworkType::MatrixXType;
+    void revertInterimUpdate(NetworkType& network) override {
+        if (!mInterimApplied) {
+            return;
+        }
+        for (auto& param : network.namedParameters()) {
+            auto const it = mVelocities.find("v." + param.name);
+            if (it != mVelocities.end() && it->second.rows() == param.value.rows() &&
+                it->second.cols() == param.value.cols()) {
+                param.value -= mMomentum * it->second;
+            }
+        }
+        mInterimApplied = false;
+    }
 
-	private: 	// private typedefs
+    void applyWeightUpdate(NetworkType& network) override {
+        this->incrementStep();
+        const NumericType lr = this->learningRate();
+        for (auto& param : network.namedParameters()) {
+            auto& v = Base::getOrZeroBuffer(mVelocities, "v." + param.name, param.value.rows(), param.value.cols());
+            MatrixXType effGrad = param.grad;
+            if (mWeightDecay > NumericType{0} && param.kind == ParamKind::WEIGHT) {
+                effGrad.noalias() += mWeightDecay * param.value;
+            }
+            v = (mMomentum * v) - (lr * effGrad);
+            if (mInterimApplied) {
+                param.value -= lr * effGrad;
+            } else {
+                param.value += v;
+            }
+        }
+        mInterimApplied = false;
+    }
 
-	public: 	//public member functions
-		AdaGradOptimizer() = delete;
-		explicit AdaGradOptimizer( NetworkType& network, NumericType learningRate = 0.01 )
-			: BaseOptimizer< NetworkType >( network ), mLearningRate( learningRate ) {
-			for ( auto const& layer : this -> getTrainableLayers( ) ) {
-				MatrixXType const& weightGradMat = layer -> getWeightGradMat( );
-				auto numRows = weightGradMat.rows( );
-				auto numCols = weightGradMat.cols( );
-				MatrixXType mat( numRows, numCols );
-				mat.setZero( );
-				mGradMatAccumSaves.emplace_back( mat );
-			}
-		}
-		AdaGradOptimizer(const AdaGradOptimizer &c) = delete;
-		~AdaGradOptimizer() = default;
+    [[nodiscard]] StateDict stateDict() const override { return mVelocities; }
 
-		//get/set member functions
-		NumericType getLearningRate( ) const { return mLearningRate; }
-		void setLearningRate( NumericType learningRate ) { mLearningRate = learningRate; }
+    [[nodiscard]] nlohmann::json metadata() const override {
+        auto meta = Base::metadata();
+        meta["momentum"] = mMomentum;
+        meta["weight_decay"] = mWeightDecay;
+        return meta;
+    }
 
-		// interface
-		void applyWeightUpdate( std::size_t batchSize ) override {
-			auto r_iter = mGradMatAccumSaves.begin( );
-			for ( auto& layerPtr : this -> getTrainableLayers( ) ) {
-				MatrixXType& weightMat = layerPtr -> getWeightMat( );
-				MatrixXType const& weightGradMat = layerPtr -> getWeightGradMat( );
-				NumericType coeff = 1.0 / static_cast< NumericType >( batchSize );
-				// accumulate squared gradient
-				MatrixXType grad_sq = coeff * coeff * weightGradMat.cwiseProduct( weightGradMat );
-				*r_iter = (*r_iter) + grad_sq;
-				MatrixXType r = *r_iter;
-				r = r.unaryExpr( [this]( auto const& ele ) {
-					return ( mLearningRate / ( 1.0e-7 + std::sqrt( ele ) ) );
-				} );
-				weightMat = weightMat - r.cwiseProduct( coeff * weightGradMat );
-				++r_iter;
-			}
-		}
+    void loadStateDict(StateDict const& state, nlohmann::json const& meta) override {
+        auto [newStep, newLr] = this->parseBaseMetadata(meta);
+        const NumericType newMu = meta.contains("momentum") ? meta.at("momentum").get<NumericType>() : mMomentum;
+        const NumericType newWd =
+            meta.contains("weight_decay") ? meta.at("weight_decay").get<NumericType>() : mWeightDecay;
+        details::validateUnitInterval(newMu, "momentum");
+        details::validateNonNegativeFinite(newWd, "weightDecay");
 
-	private: 	//private member functions
+        this->setStepCount(newStep);
+        this->setLearningRateUnchecked(newLr);
+        mMomentum = newMu;
+        mWeightDecay = newWd;
+        mVelocities = state;
+        mInterimApplied = false;
+    }
 
-	public: 	//public data members
+  private:
+    NumericType mMomentum;
+    NumericType mWeightDecay;
+    StateDict mVelocities;
+    bool mInterimApplied{false};
+};
 
-	private: 	//private data members
-		NumericType mLearningRate;
-		std::vector< MatrixXType > mGradMatAccumSaves = { };
-	}; // end of class AdaGradOptimizer
+/**
+ * AdaGrad optimizer:
+ *   r_{t+1} = r_t + g_t^2
+ *   theta_{t+1} = theta_t - (lr / (eps + sqrt(r_{t+1}))) * g_t
+ */
+template <NumericTraitsLike NumericTraitsType = DoubleTraits>
+class AdaGradOptimizer final : public BaseOptimizer<NumericTraitsType> {
+  public:
+    using Base = BaseOptimizer<NumericTraitsType>;
+    using NumericType = typename Base::NumericType;
+    using MatrixXType = typename Base::MatrixXType;
+    using NetworkType = typename Base::NetworkType;
+    using StateDict = typename Base::StateDict;
 
-	/**
-	 *RMSPropOptimizer.
-	 */
-	template< typename NetworkType >
-	class RMSPropOptimizer
-		: public BaseOptimizer< NetworkType > {
-	public: 	// public typedefs
-		using NumericType = typename NetworkType::NumericType;
-		using VectorXType = typename NetworkType::VectorXType;
-		using MatrixXType = typename NetworkType::MatrixXType;
+    explicit AdaGradOptimizer(NumericType learningRate = NumericType{0.01}, NumericType eps = NumericType{1e-8})
+        : Base(learningRate), mEps(eps) {
+        details::validatePositiveFinite(mEps, "eps");
+    }
 
-	private: 	// private typedefs
+    [[nodiscard]] std::string typeName() const override { return "adagrad"; }
 
-	public: 	//public member functions
-		RMSPropOptimizer() = delete;
-		explicit RMSPropOptimizer( NetworkType& network, NumericType learningRate = 0.001, NumericType decayRate = 0.9 )
-			: BaseOptimizer< NetworkType >( network ), mLearningRate( learningRate ), mDecayRate( decayRate ) {
-			for ( auto const& layer : this -> getTrainableLayers( ) ) {
-				MatrixXType const& weightGradMat = layer -> getWeightGradMat( );
-				auto numRows = weightGradMat.rows( );
-				auto numCols = weightGradMat.cols( );
-				MatrixXType mat( numRows, numCols );
-				mat.setZero( );
-				mGradMatAccumSaves.emplace_back( mat );
-			}
-		}
-		RMSPropOptimizer( RMSPropOptimizer const& other ) = delete;
-		~RMSPropOptimizer() = default;
+    void applyWeightUpdate(NetworkType& network) override {
+        this->incrementStep();
+        const NumericType lr = this->learningRate();
+        for (auto& param : network.namedParameters()) {
+            auto& r = Base::getOrZeroBuffer(mAccumulators, "r." + param.name, param.value.rows(), param.value.cols());
+            r.array() += param.grad.array().square();
+            param.value.array() -= (lr / (mEps + r.array().sqrt())) * param.grad.array();
+        }
+    }
 
-		//get/set member functions
-		NumericType getLearningRate( ) const { return mLearningRate; }
-		void setLearningRate( NumericType learningRate ) { mLearningRate = learningRate; }
-		NumericType getDecayRate( ) const { return mDecayRate; }
-		void setDecayRate( NumericType decayRate ) { mDecayRate = decayRate; }
+    [[nodiscard]] StateDict stateDict() const override { return mAccumulators; }
 
-		// interface
-		void applyWeightUpdate( std::size_t batchSize ) override {
-			auto r_iter = mGradMatAccumSaves.begin( );
-			for ( auto& layerPtr : this -> getTrainableLayers( ) ) {
-				MatrixXType& weightMat = layerPtr -> getWeightMat( );
-				MatrixXType const& weightGradMat = layerPtr -> getWeightGradMat( );
-				NumericType coeff = 1.0 / static_cast< NumericType >( batchSize );
-				// accumulate squared gradient
-				MatrixXType grad_sq = coeff * coeff * weightGradMat.cwiseProduct( weightGradMat );
-				*r_iter = mDecayRate * (*r_iter) + (1.0 - mDecayRate ) * grad_sq;
-				MatrixXType r = *r_iter;
-				r = r.unaryExpr( [this]( auto const& ele ) {
-					return ( mLearningRate / ( 1.0e-6 + std::sqrt( ele ) ) );
-				} );
-				weightMat = weightMat - r.cwiseProduct( coeff * weightGradMat );
-				++r_iter;
-			}
-		}
+    [[nodiscard]] nlohmann::json metadata() const override {
+        auto meta = Base::metadata();
+        meta["eps"] = mEps;
+        return meta;
+    }
 
-	private: 	//private member functions
+    void loadStateDict(StateDict const& state, nlohmann::json const& meta) override {
+        auto [newStep, newLr] = this->parseBaseMetadata(meta);
+        const NumericType newEps = meta.contains("eps") ? meta.at("eps").get<NumericType>() : mEps;
+        details::validatePositiveFinite(newEps, "eps");
 
-	public: 	//public data members
+        this->setStepCount(newStep);
+        this->setLearningRateUnchecked(newLr);
+        mEps = newEps;
+        mAccumulators = state;
+    }
 
-	private: 	//private data members
-		NumericType mLearningRate, mDecayRate;
-		std::vector< MatrixXType > mGradMatAccumSaves = { };
-	}; // end of class RMSPropOptimizer
+  private:
+    NumericType mEps;
+    StateDict mAccumulators;
+};
 
-	/**
-	 *RMSPropNestMomOptimizer.
-	 */
-	template< typename NetworkType >
-	class RMSPropNestMomOptimizer
-		: public BaseOptimizer< NetworkType > {
-	public: 	// public typedefs
-		using NumericType = typename NetworkType::NumericType;
-		using VectorXType = typename NetworkType::VectorXType;
-		using MatrixXType = typename NetworkType::MatrixXType;
+/**
+ * RMSProp optimizer:
+ *   r_{t+1} = rho * r_t + (1 - rho) * g_t^2
+ *   theta_{t+1} = theta_t - (lr / (eps + sqrt(r_{t+1}))) * g_t
+ */
+template <NumericTraitsLike NumericTraitsType = DoubleTraits>
+class RMSPropOptimizer final : public BaseOptimizer<NumericTraitsType> {
+  public:
+    using Base = BaseOptimizer<NumericTraitsType>;
+    using NumericType = typename Base::NumericType;
+    using MatrixXType = typename Base::MatrixXType;
+    using NetworkType = typename Base::NetworkType;
+    using StateDict = typename Base::StateDict;
 
-	private: 	// private typedefs
+    explicit RMSPropOptimizer(NumericType learningRate = NumericType{0.001}, NumericType decayRate = NumericType{0.9},
+                              NumericType eps = NumericType{1e-8})
+        : Base(learningRate), mDecayRate(decayRate), mEps(eps) {
+        details::validateUnitInterval(mDecayRate, "decayRate");
+        details::validatePositiveFinite(mEps, "eps");
+    }
 
-	public: 	//public member functions
-		RMSPropNestMomOptimizer() = delete;
-		explicit RMSPropNestMomOptimizer( NetworkType& network, NumericType learningRate = 0.001, NumericType momentum = 0.9, NumericType decayRate = 0.9 )
-			: BaseOptimizer< NetworkType >( network ), mLearningRate( learningRate ), mMomentum( momentum ), mDecayRate( decayRate ) {
-			for ( auto const& layer : this -> getTrainableLayers( ) ) {
-				MatrixXType const& weightGradMat = layer -> getWeightGradMat( );
-				auto numRows = weightGradMat.rows( );
-				auto numCols = weightGradMat.cols( );
-				MatrixXType mat( numRows, numCols );
-				mat.setZero( );
-				mWeightGradMatSaves.emplace_back( mat );
-				mGradMatAccumSaves.emplace_back( mat );
-			}
-		}
-		RMSPropNestMomOptimizer( RMSPropNestMomOptimizer const& other ) = delete;
-		~RMSPropNestMomOptimizer() = default;
+    [[nodiscard]] std::string typeName() const override { return "rmsprop"; }
+    [[nodiscard]] NumericType decayRate() const noexcept { return mDecayRate; }
+    void setDecayRate(NumericType rho) {
+        details::validateUnitInterval(rho, "decayRate");
+        mDecayRate = rho;
+    }
 
-		//get/set member functions
-		NumericType getLearningRate( ) const { return mLearningRate; }
-		void setLearningRate( NumericType learningRate ) { mLearningRate = learningRate; }
-		NumericType getMomentum( ) const { return mMomentum; }
-		void setMomentum( NumericType momentum ) { mMomentum = momentum; }
-		NumericType getDecayRate( ) const { return mDecayRate; }
-		void setDecayRate( NumericType decayRate ) { mDecayRate = decayRate; }
+    void applyWeightUpdate(NetworkType& network) override {
+        this->incrementStep();
+        const NumericType lr = this->learningRate();
+        for (auto& param : network.namedParameters()) {
+            auto& r = Base::getOrZeroBuffer(mAccumulators, "r." + param.name, param.value.rows(), param.value.cols());
+            r.array() = (mDecayRate * r.array()) + ((NumericType{1} - mDecayRate) * param.grad.array().square());
+            param.value.array() -= (lr / (mEps + r.array().sqrt())) * param.grad.array();
+        }
+    }
 
-		// interface
-		void applyInterimUpdate( ) override {
-			auto v_iter = mWeightGradMatSaves.begin( );
-			for ( auto& layerPtr : this -> getTrainableLayers( ) ) {
-				MatrixXType& weightMat = layerPtr -> getWeightMat( );
-				weightMat = weightMat + mMomentum * ( *v_iter );
-				++v_iter;
-			}
-		}
-		void applyWeightUpdate( std::size_t batchSize ) override {
-			auto v_iter = mWeightGradMatSaves.begin( );
-			auto r_iter = mGradMatAccumSaves.begin( );
-			for ( auto& layerPtr : this -> getTrainableLayers( ) ) {
-				MatrixXType& weightMat = layerPtr -> getWeightMat( );
-				MatrixXType const& weightGradMat = layerPtr -> getWeightGradMat( );
-				NumericType coeff = 1.0 / static_cast< NumericType >( batchSize );
-				// accumulate squared gradient
-				MatrixXType grad_sq = coeff * coeff * weightGradMat.cwiseProduct( weightGradMat );
-				*r_iter = mDecayRate * (*r_iter) + (1.0 - mDecayRate ) * grad_sq;
-				MatrixXType r = *r_iter;
-				r = r.unaryExpr( [this]( auto const& ele ) {
-					return ( mLearningRate / ( 1.0e-7 + std::sqrt( ele ) ) );
-				} );
-				MatrixXType v = mMomentum * ( *v_iter ) - r.cwiseProduct( coeff * weightGradMat );
-				*v_iter = v;
-				weightMat = weightMat - r.cwiseProduct( coeff * weightGradMat );
-				++v_iter;
-				++r_iter;
-			}
-		}
+    [[nodiscard]] StateDict stateDict() const override { return mAccumulators; }
 
-	private: 	//private member functions
+    [[nodiscard]] nlohmann::json metadata() const override {
+        auto meta = Base::metadata();
+        meta["decay_rate"] = mDecayRate;
+        meta["eps"] = mEps;
+        return meta;
+    }
 
-	public: 	//public data members
+    void loadStateDict(StateDict const& state, nlohmann::json const& meta) override {
+        auto [newStep, newLr] = this->parseBaseMetadata(meta);
+        const NumericType newDecay =
+            meta.contains("decay_rate") ? meta.at("decay_rate").get<NumericType>() : mDecayRate;
+        const NumericType newEps = meta.contains("eps") ? meta.at("eps").get<NumericType>() : mEps;
+        details::validateUnitInterval(newDecay, "decayRate");
+        details::validatePositiveFinite(newEps, "eps");
 
-	private: 	//private data members
-		NumericType mLearningRate, mMomentum, mDecayRate;
-		std::vector< MatrixXType > mWeightGradMatSaves = { }, mGradMatAccumSaves = { };
-	}; // end of class RMSPropNestMomOptimizer
+        this->setStepCount(newStep);
+        this->setLearningRateUnchecked(newLr);
+        mDecayRate = newDecay;
+        mEps = newEps;
+        mAccumulators = state;
+    }
 
-} // end NNet
+  private:
+    NumericType mDecayRate;
+    NumericType mEps;
+    StateDict mAccumulators;
+};
 
-#endif // OPTIMIZERS_HPP
+/**
+ * RMSProp with Nesterov momentum (Goodfellow et al., Algorithm 8.6).
+ */
+template <NumericTraitsLike NumericTraitsType = DoubleTraits>
+class RMSPropNestMomOptimizer final : public BaseOptimizer<NumericTraitsType> {
+  public:
+    using Base = BaseOptimizer<NumericTraitsType>;
+    using NumericType = typename Base::NumericType;
+    using MatrixXType = typename Base::MatrixXType;
+    using NetworkType = typename Base::NetworkType;
+    using StateDict = typename Base::StateDict;
+
+    explicit RMSPropNestMomOptimizer(NumericType learningRate = NumericType{0.001},
+                                     NumericType momentum = NumericType{0.9}, NumericType decayRate = NumericType{0.9},
+                                     NumericType eps = NumericType{1e-8})
+        : Base(learningRate), mMomentum(momentum), mDecayRate(decayRate), mEps(eps) {
+        details::validateUnitInterval(mMomentum, "momentum");
+        details::validateUnitInterval(mDecayRate, "decayRate");
+        details::validatePositiveFinite(mEps, "eps");
+    }
+
+    [[nodiscard]] std::string typeName() const override { return "rmsprop_nesterov"; }
+    [[nodiscard]] NumericType momentum() const noexcept { return mMomentum; }
+    [[nodiscard]] NumericType decayRate() const noexcept { return mDecayRate; }
+
+    void applyInterimUpdate(NetworkType& network) override {
+        if (mInterimApplied) {
+            throw std::logic_error("RMSPropNestMomOptimizer::applyInterimUpdate called while interim is active");
+        }
+        for (auto& param : network.namedParameters()) {
+            auto const it = mState.find("v." + param.name);
+            if (it != mState.end() && it->second.rows() == param.value.rows() &&
+                it->second.cols() == param.value.cols()) {
+                param.value += mMomentum * it->second;
+            }
+        }
+        mInterimApplied = true;
+    }
+
+    void revertInterimUpdate(NetworkType& network) override {
+        if (!mInterimApplied) {
+            return;
+        }
+        for (auto& param : network.namedParameters()) {
+            auto const it = mState.find("v." + param.name);
+            if (it != mState.end() && it->second.rows() == param.value.rows() &&
+                it->second.cols() == param.value.cols()) {
+                param.value -= mMomentum * it->second;
+            }
+        }
+        mInterimApplied = false;
+    }
+
+    void applyWeightUpdate(NetworkType& network) override {
+        this->incrementStep();
+        const NumericType lr = this->learningRate();
+        for (auto& param : network.namedParameters()) {
+            auto& v = Base::getOrZeroBuffer(mState, "v." + param.name, param.value.rows(), param.value.cols());
+            auto& r = Base::getOrZeroBuffer(mState, "r." + param.name, param.value.rows(), param.value.cols());
+            r.array() = (mDecayRate * r.array()) + ((NumericType{1} - mDecayRate) * param.grad.array().square());
+            MatrixXType stepDelta = ((lr / (mEps + r.array().sqrt())) * param.grad.array()).matrix();
+            v = (mMomentum * v) - stepDelta;
+            if (mInterimApplied) {
+                param.value -= stepDelta;
+            } else {
+                param.value += v;
+            }
+        }
+        mInterimApplied = false;
+    }
+
+    [[nodiscard]] StateDict stateDict() const override { return mState; }
+
+    [[nodiscard]] nlohmann::json metadata() const override {
+        auto meta = Base::metadata();
+        meta["momentum"] = mMomentum;
+        meta["decay_rate"] = mDecayRate;
+        meta["eps"] = mEps;
+        return meta;
+    }
+
+    void loadStateDict(StateDict const& state, nlohmann::json const& meta) override {
+        auto [newStep, newLr] = this->parseBaseMetadata(meta);
+        const NumericType newMu = meta.contains("momentum") ? meta.at("momentum").get<NumericType>() : mMomentum;
+        const NumericType newDecay =
+            meta.contains("decay_rate") ? meta.at("decay_rate").get<NumericType>() : mDecayRate;
+        const NumericType newEps = meta.contains("eps") ? meta.at("eps").get<NumericType>() : mEps;
+        details::validateUnitInterval(newMu, "momentum");
+        details::validateUnitInterval(newDecay, "decayRate");
+        details::validatePositiveFinite(newEps, "eps");
+
+        this->setStepCount(newStep);
+        this->setLearningRateUnchecked(newLr);
+        mMomentum = newMu;
+        mDecayRate = newDecay;
+        mEps = newEps;
+        mState = state;
+        mInterimApplied = false;
+    }
+
+  private:
+    NumericType mMomentum;
+    NumericType mDecayRate;
+    NumericType mEps;
+    StateDict mState;
+    bool mInterimApplied{false};
+};
+
+/**
+ * Adam / AdamW optimizer with bias correction and decoupled weight decay
+ * (Kingma & Ba 2015; Loshchilov & Hutter 2019).
+ */
+template <NumericTraitsLike NumericTraitsType = DoubleTraits>
+class AdamOptimizer final : public BaseOptimizer<NumericTraitsType> {
+  public:
+    using Base = BaseOptimizer<NumericTraitsType>;
+    using NumericType = typename Base::NumericType;
+    using MatrixXType = typename Base::MatrixXType;
+    using NetworkType = typename Base::NetworkType;
+    using StateDict = typename Base::StateDict;
+
+    explicit AdamOptimizer(NumericType learningRate = NumericType{0.001}, NumericType beta1 = NumericType{0.9},
+                           NumericType beta2 = NumericType{0.999}, NumericType eps = NumericType{1e-8},
+                           NumericType weightDecay = NumericType{0})
+        : Base(learningRate), mBeta1(beta1), mBeta2(beta2), mEps(eps), mWeightDecay(weightDecay) {
+        details::validateUnitInterval(mBeta1, "beta1");
+        details::validateUnitInterval(mBeta2, "beta2");
+        details::validatePositiveFinite(mEps, "eps");
+        details::validateNonNegativeFinite(mWeightDecay, "weightDecay");
+    }
+
+    [[nodiscard]] std::string typeName() const override { return "adam"; }
+
+    void applyWeightUpdate(NetworkType& network) override {
+        this->incrementStep();
+        const NumericType lr = this->learningRate();
+        const auto stepF = static_cast<NumericType>(this->stepCount());
+        const NumericType biasCorr1 = NumericType{1} - std::pow(mBeta1, stepF);
+        const NumericType biasCorr2 = NumericType{1} - std::pow(mBeta2, stepF);
+
+        for (auto& param : network.namedParameters()) {
+            auto& m = Base::getOrZeroBuffer(mState, "m." + param.name, param.value.rows(), param.value.cols());
+            auto& v = Base::getOrZeroBuffer(mState, "v." + param.name, param.value.rows(), param.value.cols());
+
+            if (mWeightDecay > NumericType{0} && param.kind == ParamKind::WEIGHT) {
+                param.value *= (NumericType{1} - (lr * mWeightDecay));
+            }
+
+            m.array() = (mBeta1 * m.array()) + ((NumericType{1} - mBeta1) * param.grad.array());
+            v.array() = (mBeta2 * v.array()) + ((NumericType{1} - mBeta2) * param.grad.array().square());
+
+            auto mHat = m.array() / biasCorr1;
+            auto vHat = v.array() / biasCorr2;
+            param.value.array() -= lr * mHat / (vHat.sqrt() + mEps);
+        }
+    }
+
+    [[nodiscard]] StateDict stateDict() const override { return mState; }
+
+    [[nodiscard]] nlohmann::json metadata() const override {
+        auto meta = Base::metadata();
+        meta["beta1"] = mBeta1;
+        meta["beta2"] = mBeta2;
+        meta["eps"] = mEps;
+        meta["weight_decay"] = mWeightDecay;
+        return meta;
+    }
+
+    void loadStateDict(StateDict const& state, nlohmann::json const& meta) override {
+        auto [newStep, newLr] = this->parseBaseMetadata(meta);
+        const NumericType newBeta1 = meta.contains("beta1") ? meta.at("beta1").get<NumericType>() : mBeta1;
+        const NumericType newBeta2 = meta.contains("beta2") ? meta.at("beta2").get<NumericType>() : mBeta2;
+        const NumericType newEps = meta.contains("eps") ? meta.at("eps").get<NumericType>() : mEps;
+        const NumericType newWd =
+            meta.contains("weight_decay") ? meta.at("weight_decay").get<NumericType>() : mWeightDecay;
+        details::validateUnitInterval(newBeta1, "beta1");
+        details::validateUnitInterval(newBeta2, "beta2");
+        details::validatePositiveFinite(newEps, "eps");
+        details::validateNonNegativeFinite(newWd, "weightDecay");
+
+        this->setStepCount(newStep);
+        this->setLearningRateUnchecked(newLr);
+        mBeta1 = newBeta1;
+        mBeta2 = newBeta2;
+        mEps = newEps;
+        mWeightDecay = newWd;
+        mState = state;
+    }
+
+  private:
+    NumericType mBeta1;
+    NumericType mBeta2;
+    NumericType mEps;
+    NumericType mWeightDecay;
+    StateDict mState;
+};
+
+} // namespace nnet
