@@ -4,6 +4,7 @@
 #include "loss/loss-function.hpp"
 #include "networks/network-trainer.hpp"
 #include "networks/neural-network.hpp"
+#include "optimizers/lr-scheduler.hpp"
 #include "optimizers/optimizers.hpp"
 #include "serialization/checkpoint.hpp"
 #include "serialization/safetensors.hpp"
@@ -101,6 +102,10 @@ TEST(Safetensors, ModelRoundTripPreservesArchitectureParametersAndPredictions) {
     net.emplaceLayer<nnet::ActivationLayer<Traits, nnet::ELUActivation>>(5, nnet::ELUActivation<Traits>(1.4));
     net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(5, 4, nnet::LayerType::HIDDEN);
     net.emplaceLayer<nnet::ActivationLayer<Traits, nnet::GELUActivation>>(4);
+    net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(4, 4, nnet::LayerType::HIDDEN);
+    net.emplaceLayer<nnet::ActivationLayer<Traits, nnet::SiLUActivation>>(4);
+    net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(4, 4, nnet::LayerType::HIDDEN);
+    net.emplaceLayer<nnet::ActivationLayer<Traits, nnet::SinActivation>>(4, nnet::SinActivation<Traits>(30.0));
     net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(4, 3, nnet::LayerType::OUTPUT);
     net.emplaceLayer<nnet::ActivationLayer<Traits, nnet::SoftMaxActivation>>(3);
 
@@ -336,6 +341,82 @@ TEST(Safetensors, LayerFactorySupportsOpenClosedCustomRegistration) {
     EXPECT_EQ(net.numLayers(), 2U);
     EXPECT_EQ(net.numInputs(), 2U);
     EXPECT_EQ(net.numOutputs(), 3U);
+}
+
+TEST(Safetensors, CheckpointWithSchedulerResumesBitwiseIdenticallyAndIsExceptionSafe) {
+    TempFileGuard tmp("nnet_test_scheduler_checkpoint.safetensors");
+
+    auto buildNet = []() {
+        nnet::NeuralNetwork<Traits> net;
+        net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(2, 6, nnet::LayerType::INPUT);
+        net.emplaceLayer<nnet::ActivationLayer<Traits, nnet::SiLUActivation>>(6);
+        net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(6, 1, nnet::LayerType::OUTPUT);
+        nnet::GlorotInitializer<Traits> init(31415ULL);
+        net.initialize(init);
+        return net;
+    };
+
+    MatrixXd x(2, 4);
+    x << -1.0, -0.3, 0.4, 1.2, //
+        0.8, -0.5, 1.1, -0.9;
+    MatrixXd y(1, 4);
+    y << 0.2, -0.6, 0.9, -0.1;
+
+    // Reference uninterrupted run: 10 steps with Warmup(3) + CosineAnnealing(7).
+    auto refNet = buildNet();
+    nnet::AdamOptimizer<Traits> refOpt(0.02);
+    nnet::WarmupScheduler<Traits> refSched(refOpt, 3,
+                                           std::make_unique<nnet::CosineAnnealingLR<Traits>>(refOpt, 7, 1e-4), 0.1);
+    nnet::NetworkTrainer<Traits, nnet::MSELoss> refTrainer(refNet, refOpt);
+    for (int step = 0; step < 10; ++step) {
+        (void)refTrainer.trainBatch(x, y);
+        (void)refSched.step();
+    }
+
+    // Interrupted run: checkpoint at step 5 (past warmup, inside cosine decay), then resume.
+    {
+        auto net = buildNet();
+        nnet::AdamOptimizer<Traits> opt(0.02);
+        nnet::WarmupScheduler<Traits> sched(opt, 3, std::make_unique<nnet::CosineAnnealingLR<Traits>>(opt, 7, 1e-4),
+                                            0.1);
+        nnet::NetworkTrainer<Traits, nnet::MSELoss> trainer(net, opt);
+        for (int step = 0; step < 5; ++step) {
+            (void)trainer.trainBatch(x, y);
+            (void)sched.step();
+        }
+        nnet::saveCheckpoint(net, opt, sched, tmp.path());
+    }
+
+    nnet::AdamOptimizer<Traits> resumedOpt(0.02);
+    nnet::WarmupScheduler<Traits> resumedSched(
+        resumedOpt, 3, std::make_unique<nnet::CosineAnnealingLR<Traits>>(resumedOpt, 7, 1e-4), 0.1);
+    auto resumedNet = nnet::loadCheckpointModel<Traits>(tmp.path(), resumedOpt, resumedSched);
+    EXPECT_EQ(resumedSched.lastStep(), 5U);
+    nnet::NetworkTrainer<Traits, nnet::MSELoss> resumedTrainer(resumedNet, resumedOpt);
+    for (int step = 5; step < 10; ++step) {
+        (void)resumedTrainer.trainBatch(x, y);
+        (void)resumedSched.step();
+    }
+
+    EXPECT_DOUBLE_EQ(resumedOpt.learningRate(), refOpt.learningRate());
+    EXPECT_EQ(resumedSched.lastStep(), refSched.lastStep());
+    EXPECT_LT((refNet.predict(x) - resumedNet.predict(x)).cwiseAbs().maxCoeff(), 1e-14);
+
+    // Loading a Warmup checkpoint into a StepLR scheduler must throw without mutating network, optimizer, or scheduler.
+    auto untouchedNet = buildNet();
+    const MatrixXd origPred = untouchedNet.predict(x);
+    nnet::AdamOptimizer<Traits> untouchedOpt(0.05);
+    nnet::StepLR<Traits> wrongSched(untouchedOpt, 2, 0.5);
+    EXPECT_THROW((void)nnet::loadCheckpoint(untouchedNet, untouchedOpt, wrongSched, tmp.path()), std::invalid_argument);
+    EXPECT_EQ(untouchedNet.predict(x), origPred);
+    EXPECT_DOUBLE_EQ(untouchedOpt.learningRate(), 0.05);
+    EXPECT_EQ(untouchedOpt.stepCount(), 0U);
+    EXPECT_EQ(wrongSched.lastStep(), 0U);
+
+    // Passing a scheduler bound to a different optimizer must throw.
+    nnet::AdamOptimizer<Traits> otherOpt(0.02);
+    EXPECT_THROW(nnet::saveCheckpoint(resumedNet, otherOpt, resumedSched, tmp.path()), std::invalid_argument);
+    EXPECT_THROW((void)nnet::loadCheckpoint(resumedNet, otherOpt, resumedSched, tmp.path()), std::invalid_argument);
 }
 
 } // namespace

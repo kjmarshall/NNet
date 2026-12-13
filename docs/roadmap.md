@@ -15,15 +15,15 @@ This document records planned feature additions (Phase 4) and longer-term archit
 
 ## Phase 4: Layers, Schedulers, Regularization & Spatial Ops
 
-These additions fit cleanly onto the current v2.0 architecture (`BaseLayer`, `ParameterView`, stateless `predict()` vs. stateful `forward()`, and Safetensors checkpoints).
+These additions fit cleanly onto the current v2.0 architecture (`BaseLayer`, `ParameterView`, stateless `predict()` vs. stateful `forward()`, and Safetensors checkpoints). Sections 4.2 (learning-rate schedulers & gradient utilities) and 4.4 (evaluation diagnostics & scientific-ML activations) are **implemented**; 4.1 and 4.3 remain planned.
 
-### 4.1 Normalization, Regularization & Residual Layers
+### 4.1 Normalization, Regularization & Residual Layers *(planned)*
 - **`LayerNormLayer`:** Per-sample feature normalization $\hat{x}_{ib} = (x_{ib} - \mu_b)/\sqrt{\sigma_b^2 + \varepsilon}$, $y_{ib} = \gamma_i \hat{x}_{ib} + \beta_i$. Exposes learnable $\gamma, \beta$ tagged so AdamW/SGD skip weight decay on them. Works identically for `batchSize = 1` (online learning) and requires no running stats.
 - **`DropoutLayer(p)`:** Inverted dropout scaling by $1/(1 - p)$ during `forward()`/`backward()`, and a clean identity pass during stateless `predict()` (no global train/eval mode toggle needed).
 - **`BatchNorm1dLayer`:** Per-feature batch normalization with learnable $\gamma, \beta$ plus exponential moving average `running_mean` and `running_var`. Introduces a **non-trainable state buffer** interface (`buffers()` / `constBuffers()`) on `BaseLayer` persisted in Safetensors alongside weights.
 - **`ResidualBlock`:** Composes an inner layer sequence $F(x)$ and outputs $x + F(x)$ (with optional linear projection shortcut when dimensions differ).
 
-### 4.2 Learning-Rate Schedulers & Gradient Utilities
+### 4.2 Learning-Rate Schedulers & Gradient Utilities *(implemented)*
 - **Schedulers (`source/nnet/optimizers/lr-scheduler.hpp`):**
   - `StepLR` and `ExponentialLR`
   - `CosineAnnealingLR`: $\eta_t = \eta_{\min} + \frac{1}{2}(\eta_{\max} - \eta_{\min})(1 + \cos(\pi t / T))$
@@ -32,13 +32,13 @@ These additions fit cleanly onto the current v2.0 architecture (`BaseLayer`, `Pa
   - Serializable metadata (`metadata()` / `loadMetadata()`) so schedules resume cleanly from Safetensors checkpoints.
 - **Gradient Clipping:** Free functions `clipGradNorm(network, maxNorm)` and `clipGradValue(network, maxAbs)` operating directly over `network.namedParameters()`.
 
-### 4.3 Pragmatic 2D Convolutional & Pooling Layers (on current `BaseLayer`)
+### 4.3 Pragmatic 2D Convolutional & Pooling Layers (on current `BaseLayer`) *(planned)*
 - **`Conv2DLayer`, `MaxPool2DLayer`, `AvgPool2DLayer`:**
   - Keep `BaseLayer`'s `(flatFeatures x batchSize)` matrix boundary while storing `(C, H, W)` shape in each spatial layer's config.
   - Implement `Conv2D` via **`im2col` / `col2im` + Eigen GEMM**, giving fast BLAS-backed convolutions without rewriting core interfaces.
   - Store weights in Safetensors using standard 4D `[C_out, C_in, kH, kW]` shape and `[C_out]` bias shape for PyTorch interoperability.
 
-### 4.4 Diagnostics & Scientific-ML Extras
+### 4.4 Diagnostics & Scientific-ML Extras *(implemented)*
 - Evaluation utilities: `accuracy`, `confusionMatrix`, `r2Score`, train/validation split helper, and early stopping callback.
 - Additional smooth activations useful for scientific ML / PINNs / surrogates: `SiLUActivation` (Swish: $x \cdot \sigma(x)$) and `SinActivation` (SIREN).
 

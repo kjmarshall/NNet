@@ -112,6 +112,13 @@ template <NumericTraitsLike Traits = DoubleTraits> class LayerFactory {
         factory.registerActivation("gelu", [](std::size_t n, nlohmann::json const&) -> BaseLayerPtr {
             return std::make_unique<ActivationLayer<Traits, GELUActivation>>(n);
         });
+        factory.registerActivation("silu", [](std::size_t n, nlohmann::json const&) -> BaseLayerPtr {
+            return std::make_unique<ActivationLayer<Traits, SiLUActivation>>(n);
+        });
+        factory.registerActivation("sin", [](std::size_t n, nlohmann::json const& params) -> BaseLayerPtr {
+            const auto omega0 = params.value("omega0", NumericType{1.0});
+            return std::make_unique<ActivationLayer<Traits, SinActivation>>(n, SinActivation<Traits>(omega0));
+        });
         factory.registerActivation("softmax", [](std::size_t n, nlohmann::json const&) -> BaseLayerPtr {
             return std::make_unique<ActivationLayer<Traits, SoftMaxActivation>>(n);
         });

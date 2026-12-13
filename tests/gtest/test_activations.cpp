@@ -3,6 +3,7 @@
 
 #include <cmath>
 #include <gtest/gtest.h>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -76,6 +77,10 @@ TEST(Activations, FiniteDifferenceGradientsAllStateless) {
     expectFiniteDiffVjpMatches(nnet::ELUActivation<Traits>{0.0}, x, d);
     expectFiniteDiffVjpMatches(nnet::ELUActivation<Traits>{1.5}, x, d);
     expectFiniteDiffVjpMatches(nnet::GELUActivation<Traits>{}, x, d);
+    expectFiniteDiffVjpMatches(nnet::SiLUActivation<Traits>{}, x, d);
+    expectFiniteDiffVjpMatches(nnet::SinActivation<Traits>{1.0}, x, d);
+    expectFiniteDiffVjpMatches(nnet::SinActivation<Traits>{3.5}, x, d);
+    expectFiniteDiffVjpMatches(nnet::SinActivation<Traits>{30.0}, x, d, 1e-4);
     expectFiniteDiffVjpMatches(nnet::SoftMaxActivation<Traits>{}, x, d);
     expectFiniteDiffVjpMatches(nnet::LogSoftMaxActivation<Traits>{}, x, d);
 }
@@ -141,6 +146,16 @@ TEST(Activations, ExtremeValuesStayFinite) {
     EXPECT_DOUBLE_EQ(elu(0, 0), 1000.0);
     EXPECT_NEAR(elu(0, 1), -1.0, 1e-12);
 
+    const nnet::SiLUActivation<Traits> siluAct;
+    const MatrixXd siluOut = siluAct.forward(extreme);
+    const MatrixXd siluGrad = siluAct.backward(extreme, siluOut, MatrixXd::Ones(3, 2));
+    EXPECT_TRUE(siluOut.allFinite());
+    EXPECT_TRUE(siluGrad.allFinite());
+    EXPECT_DOUBLE_EQ(siluOut(0, 0), 1000.0);
+    EXPECT_DOUBLE_EQ(siluOut(0, 1), 0.0);
+    EXPECT_DOUBLE_EQ(siluGrad(0, 0), 1.0);
+    EXPECT_DOUBLE_EQ(siluGrad(0, 1), 0.0);
+
     const MatrixXd sm = nnet::SoftMaxActivation<Traits>{}.forward(extreme);
     EXPECT_TRUE(sm.allFinite());
     for (Eigen::Index c = 0; c < sm.cols(); ++c) {
@@ -157,7 +172,16 @@ TEST(Activations, ExtremeValuesStayFinite) {
 TEST(Activations, ParameterValidationAndLayerContracts) {
     EXPECT_THROW((nnet::LeakyReLUActivation<Traits>(-0.1)), std::invalid_argument);
     EXPECT_THROW((nnet::ELUActivation<Traits>(-1.0)), std::invalid_argument);
+    EXPECT_THROW((nnet::SinActivation<Traits>(0.0)), std::invalid_argument);
+    EXPECT_THROW((nnet::SinActivation<Traits>(-5.0)), std::invalid_argument);
+    EXPECT_THROW((nnet::SinActivation<Traits>(std::numeric_limits<double>::quiet_NaN())), std::invalid_argument);
     EXPECT_THROW((nnet::ActivationLayer<Traits, nnet::ReLUActivation>(0)), std::invalid_argument);
+
+    const nnet::SinActivation<Traits> siren(30.0);
+    EXPECT_DOUBLE_EQ(siren.omega0(), 30.0);
+    EXPECT_DOUBLE_EQ(siren.toConfig().at("omega0").get<double>(), 30.0);
+    EXPECT_EQ(siren, nnet::SinActivation<Traits>(30.0));
+    EXPECT_NE(siren, nnet::SinActivation<Traits>(1.0));
 
     nnet::ActivationLayer<Traits, nnet::ReLUActivation> layer(4);
     const MatrixXd badShape = MatrixXd::Ones(3, 2);

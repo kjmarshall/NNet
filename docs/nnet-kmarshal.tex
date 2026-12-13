@@ -129,7 +129,7 @@ product (VJP):
 For elementwise activations ($a_{j} = f(o_{j})$), the Jacobian is diagonal
 and Eq.~\eqref{eq:vjp-general} simplifies to
 $\delta_{i}^{\text{in}} = \delta_{i}^{\text{up}} f'(o_{i})$ (no sum on $i$).
-Below are all 11 activations implemented in \texttt{activation-layer.hpp}:
+Below are all 13 activations implemented in \texttt{activation-layer.hpp}:
 
 \begin{itemize}
 \item \textbf{Identity:}
@@ -219,6 +219,24 @@ Below are all 11 activations implemented in \texttt{activation-layer.hpp}:
     a_{i} &= o_{i}\,\Phi(o_{i}), &
     \delta_{i}^{\text{in}} &= \delta_{i}^{\text{up}} \bigl(\Phi(o_{i}) + o_{i}\,\phi(o_{i})\bigr).
   \end{align}
+
+\item \textbf{SiLU (Swish):}
+  With logistic sigmoid $\sigma(x) = (1 + e^{-x})^{-1}$:
+  \begin{align}
+    a_{i} &= o_{i}\,\sigma(o_{i}), &
+    \delta_{i}^{\text{in}} &= \delta_{i}^{\text{up}}\,\sigma(o_{i})\bigl(1 + o_{i}(1 - \sigma(o_{i}))\bigr).
+  \end{align}
+  Both $\sigma(o_{i})$ and $1 - \sigma(o_{i})$ are computed in piecewise form to avoid
+  exponential overflow and catastrophic cancellation for large $|o_{i}|$.
+
+\item \textbf{Sin (SIREN, frequency scale $\omega_{0} > 0$):}
+  \begin{align}
+    a_{i} &= \sin(\omega_{0} o_{i}), &
+    \delta_{i}^{\text{in}} &= \delta_{i}^{\text{up}}\,\omega_{0}\cos(\omega_{0} o_{i}).
+  \end{align}
+  Unlike piecewise-linear units whose second derivative vanishes almost everywhere,
+  all higher derivatives remain smooth and periodic, making \texttt{SinActivation}
+  well suited to implicit neural representations and smooth PDE surrogates.
 
 \item \textbf{SoftMax:}
   Let $m = \max_{j} o_{j}$ for numerical stability:
@@ -314,6 +332,13 @@ initialized to zero:
     \implies
     \sigma = \sqrt{\frac{2}{d_{\text{in}}}}.
   \end{equation}
+\item \textbf{SIREN Uniform} (sinusoidal activations $\sin(\omega_{0} x)$, default $c = 6$):
+  \begin{align}
+    W_{ij}^{(1)} &\sim \mathcal{U}\!\left(-\frac{1}{d_{\text{in}}},\, \frac{1}{d_{\text{in}}}\right), &
+    W_{ij}^{(k)} &\sim \mathcal{U}\!\left(-\frac{\sqrt{c/d_{\text{in}}}}{\omega_{0}},\, \frac{\sqrt{c/d_{\text{in}}}}{\omega_{0}}\right)
+    \quad (k \ge 2),
+  \end{align}
+  which preserves $\arcsin$-distributed pre-activations across depth.
 \end{itemize}
 
 \section{Optimization Algorithms}
@@ -375,15 +400,71 @@ state persistence via \texttt{stateDict()}:
   \end{align}
 \end{itemize}
 
-\section{Software Architecture and Checkpointing}
+\subsection{Learning-Rate Schedules and Gradient Clipping}
+\label{sec:schedulers-clipping}
+
+All schedulers in \texttt{lr-scheduler.hpp} operate polymorphically on \texttt{BaseOptimizer}
+and serialize their state via JSON metadata for checkpoint resumption:
+\begin{itemize}
+\item \textbf{Step Decay (\texttt{StepLR}):}
+  $\eta(t) = \eta_{0}\,\gamma^{\lfloor t / k \rfloor}$ for period $k \ge 1$ and $\gamma > 0$.
+\item \textbf{Exponential Decay (\texttt{ExponentialLR}):}
+  $\eta(t) = \eta_{0}\,\gamma^{t}$.
+\item \textbf{Cosine Annealing (\texttt{CosineAnnealingLR}):}
+  \begin{equation}
+    \eta(t) = \eta_{\min} + \frac{1}{2}(\eta_{0} - \eta_{\min})
+    \left(1 + \cos\!\left(\frac{\pi \min(t, T)}{T}\right)\right),
+    \qquad 0 < \eta_{\min} \le \eta_{0}.
+  \end{equation}
+\item \textbf{Linear Warmup Combinator (\texttt{WarmupScheduler}):}
+  For $0 \le t \le W$ with start factor $s \in (0, 1]$, linearly ramps
+  $\eta(t) = \eta_{0}\bigl(s + (1 - s)\, t / W\bigr)$ and then delegates $t > W$
+  to any wrapped step scheduler at shifted step $t - W$.
+\item \textbf{Metric-Driven Plateau Decay (\texttt{ReduceLROnPlateau}):}
+  Multiplies $\eta \leftarrow \max(\gamma \eta, \eta_{\min})$ after more than $p$
+  consecutive evaluations without reducing the monitored validation loss by at least
+  $\delta_{\min}$, optionally followed by a cooldown window.
+\end{itemize}
+
+To guard against exploding gradients, \texttt{grad-clipping.hpp} provides two in-place
+operations invocable directly or through \texttt{NetworkTrainer::setPostBackwardHook}:
+\begin{itemize}
+\item \textbf{Global-Norm Clipping (\texttt{clipGradNorm}):}
+  Computes the overflow-safe scaled Frobenius norm
+  $\|\vect{g}\|_{2} = \bigl(\sum_{p} \|\vect{g}_{p}\|_{F}^{2}\bigr)^{1/2}$ over all
+  trainable parameters and, whenever $\|\vect{g}\|_{2} > c$, rescales every gradient
+  tensor by $c / \|\vect{g}\|_{2}$ (preserving the exact descent direction).
+\item \textbf{Elementwise Value Clipping (\texttt{clipGradValue}):}
+  Clamps each gradient component to $[-c, c]$.
+\end{itemize}
+
+\section{Evaluation Metrics, Validation Splits, and Architecture}
 \label{sec:architecture}
+
+For quantitative generalization checks without external boilerplate,
+\texttt{evaluation/metrics.hpp}, \texttt{data-handlers/dataset-split.hpp}, and
+\texttt{evaluation/early-stopping.hpp} provide:
+\begin{itemize}
+\item \textbf{Classification:} \texttt{accuracy} (multiclass argmax or binary threshold)
+  and \texttt{confusionMatrix} $C \in \mathbb{N}^{K \times K}$ where $C_{rc}$ counts
+  samples of true class $r$ predicted as class $c$.
+\item \textbf{Regression:} Mean absolute error (MAE), root mean squared error (RMSE),
+  and variance-weighted coefficient of determination
+  \begin{equation}
+    R^{2} = 1 - \frac{\sum_{i,b} (Y_{ib} - \hat{Y}_{ib})^{2}}{\sum_{i,b} (Y_{ib} - \bar{Y}_{i})^{2}},
+    \qquad \bar{Y}_{i} = \frac{1}{B}\sum_{b=0}^{B-1} Y_{ib}.
+  \end{equation}
+\item \textbf{Generalization Utilities:} Seeded deterministic \texttt{trainValidationSplit}
+  partitioning and \texttt{EarlyStopping} with in-memory best-weight restoration and
+  optional best-checkpoint persistence on disk.
+\end{itemize}
 
 NNet v2.0 separates model definition, training orchestration, and persistence into independent components:
 \begin{enumerate}
 \item \textbf{C++20 Concepts \& Traits:} Compile-time policies (\texttt{ActivationPolicy}, \texttt{LossPolicy}, \texttt{WeightInitializer}) are checked directly at template boundaries via C++20 \texttt{concepts}.
-\item \textbf{Uniform Parameter Views:} Layers expose zero-copy Eigen \texttt{Map} descriptors (\texttt{ParameterView}) tagged as \texttt{WEIGHT}, \texttt{BIAS}, or \texttt{ACTIVATION\_PARAM}, allowing optimizers, initializers, and checkpoints to work across dense layers and trainable activations (\texttt{PReLU}) without runtime downcasting.
-\item \textbf{Online and Epoch Training:} \texttt{NeuralNetwork::predict} runs stateless inference independently of any trainer, while \texttt{NetworkTrainer} supports both shuffled epoch loops (\texttt{trainEpoch}) and incremental online updates (\texttt{trainBatch} / \texttt{trainSample}).
-\item \textbf{Safetensors Persistence:} Model checkpoints (\texttt{saveModel} and \texttt{loadModel}) store declarative JSON architecture metadata alongside row-major little-endian IEEE-754 parameter tensors in the open Safetensors binary format. Full training checkpoints (via \texttt{saveCheckpoint} and \texttt{loadCheckpointModel}) additionally store optimizer moment/velocity buffers and step counters so interrupted or online training resumes bit-for-bit identically.
+\item \textbf{Uniform Parameter Views:} Layers expose zero-copy Eigen \texttt{Map} descriptors (\texttt{ParameterView}) tagged as \texttt{WEIGHT}, \texttt{BIAS}, or \texttt{ACTIVATION\_PARAM}, allowing optimizers, gradient clippers, initializers, and checkpoints to work uniformly without runtime downcasting.
+\item \textbf{Online and Epoch Training:} \texttt{NeuralNetwork::predict} runs stateless inference independently of any trainer, while \texttt{NetworkTrainer} supports both shuffled epoch loops (\texttt{trainEpoch}) and incremental online updates (\texttt{trainBatch} / \texttt{trainSample}) with optional post-backward hooks.
+\item \textbf{Safetensors Persistence:} Model checkpoints (\texttt{saveModel} and \texttt{loadModel}) store declarative JSON architecture metadata alongside row-major little-endian IEEE-754 parameter tensors in the open Safetensors binary format. Full training checkpoints (via \texttt{saveCheckpoint} and \texttt{loadCheckpointModel}) additionally store optimizer moment/velocity buffers, step counters, and optional learning-rate scheduler metadata (\texttt{nnet.scheduler}) so interrupted or online training resumes bit-for-bit identically.
 \end{enumerate}
 
 \end{document}

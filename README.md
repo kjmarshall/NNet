@@ -19,7 +19,9 @@ Mathematical derivations for batched backpropagation, activation vector-Jacobian
   - [Initializers](#initializers)
   - [NeuralNetwork](#neuralnetwork)
   - [Optimizers](#optimizers)
+  - [Learning-Rate Schedulers & Gradient Clipping](#learning-rate-schedulers--gradient-clipping)
   - [Training: Epoch & Online Learning](#training-epoch--online-learning)
+  - [Evaluation Metrics, Validation Splits & Early Stopping](#evaluation-metrics-validation-splits--early-stopping)
   - [Data Handlers](#data-handlers)
 - [Checkpointing & Safetensors Interoperability](#checkpointing--safetensors-interoperability)
 - [Testing & Numerical Verification](#testing--numerical-verification)
@@ -46,8 +48,9 @@ nix develop
 # Format all C++ and Nix files
 nix fmt
 
-# Run the standalone synthetic regression example
+# Run the standalone synthetic regression and SIREN 2D field examples
 ./result/bin/nnet-regression --synthetic
+./result/bin/nnet-siren /tmp/siren_best.safetensors
 ```
 
 ### Building with CMake
@@ -69,7 +72,7 @@ ctest --test-dir build --output-on-failure
 
 ## Architecture & API
 
-All library symbols live in `namespace nnet` (with utilities in `nnet::utils` and low-level Safetensors I/O in `nnet::safetensors`). Complete end-to-end usage is shown in [tests/regression/regression-test.cpp](./tests/regression/regression-test.cpp) and [tests/mnist/mnist-test.cpp](./tests/mnist/mnist-test.cpp).
+All library symbols live in `namespace nnet` (with utilities in `nnet::utils` and low-level Safetensors I/O in `nnet::safetensors`). Complete end-to-end usage is shown in [tests/regression/regression-test.cpp](./tests/regression/regression-test.cpp), [tests/mnist/mnist-test.cpp](./tests/mnist/mnist-test.cpp), and [tests/siren/siren-test.cpp](./tests/siren/siren-test.cpp).
 
 ### Numeric Traits & C++20 Concepts
 
@@ -113,6 +116,8 @@ net.emplaceLayer<nnet::FullyConnectedLayer<Traits>>(784, 300, nnet::LayerType::I
 | PReLU | `PReLUActivation(alpha)` | **Trainable** negative slope $\alpha$ exposed via `ParameterView` |
 | ELU | `ELUActivation(alpha)` | Overflow-safe negative branch, $\alpha \ge 0$ (default `1.0`) |
 | GELU | `GELUActivation` | Exact $\frac{1}{2}x(1 + \operatorname{erf}(x/\sqrt{2}))$ and derivative |
+| SiLU (Swish) | `SiLUActivation` | Smooth $x \cdot \sigma(x)$ with overflow- and cancellation-safe VJP |
+| Sin (SIREN) | `SinActivation(omega0)` | Periodic $\sin(\omega_0 x)$ for implicit fields & scientific ML |
 | SoftMax | `SoftMaxActivation` | Max-shifted stable forward + $O(d \cdot B)$ VJP |
 | LogSoftMax | `LogSoftMaxActivation` | Max-shifted stable forward + general exact VJP |
 
@@ -132,6 +137,7 @@ Weight initializers ([source/nnet/initializers/weight-initializer.hpp](./source/
 - `GaussInitializer(seed, mean, stdDev)` — $\mathcal{N}(\mu, \sigma^2)$
 - `GlorotInitializer(seed)` — Xavier normal, $\mathcal{N}\!\left(0,\, \sqrt{2 / (n_{\text{in}} + n_{\text{out}})}^2\right)$
 - `HeInitializer(seed)` — Kaiming normal, $\mathcal{N}\!\left(0,\, \sqrt{2 / n_{\text{in}}}^2\right)$
+- `SirenInitializer(seed, omega0, mode, c)` — SIREN uniform initialization: $\mathcal{U}(-1/n_{\text{in}}, 1/n_{\text{in}})$ for the first layer and $\mathcal{U}(-\sqrt{c/n_{\text{in}}}/\omega_0, \sqrt{c/n_{\text{in}}}/\omega_0)$ ($c = 6$) for hidden/output layers (`SirenLayerMode::AUTO` transitions automatically across `net.initialize(...)`)
 - `ZeroInitializer` — all zeros (useful for deterministic tests)
 
 Calling `net.initialize(initializer)` initializes `WEIGHT` parameters via the initializer, zeroes `BIAS` vectors, and preserves `ACTIVATION_PARAM` defaults (such as `PReLU`'s initial $\alpha$).
@@ -169,9 +175,35 @@ All optimizers inherit `nnet::BaseOptimizer<Traits>` ([source/nnet/optimizers/ba
 - `RMSPropNestMomOptimizer(lr, momentum, decayRate, eps)` — RMSProp with exception-safe Nesterov lookahead
 - `AdamOptimizer(lr, beta1, beta2, eps, weightDecay)` — Bias-corrected Adam, or **AdamW** with decoupled weight decay when `weightDecay > 0`
 
+### Learning-Rate Schedulers & Gradient Clipping
+
+Composable learning-rate schedulers ([source/nnet/optimizers/lr-scheduler.hpp](./source/nnet/optimizers/lr-scheduler.hpp)) operate polymorphically on `BaseOptimizer<Traits>` and serialize state cleanly via `metadata()` / `loadMetadata()`:
+
+- `StepLR(optimizer, stepSize, gamma)` — decays LR by `gamma` every `stepSize` steps/epochs.
+- `ExponentialLR(optimizer, gamma)` — exponential decay $\eta_t = \eta_0 \gamma^t$.
+- `CosineAnnealingLR(optimizer, tMax, etaMin)` — cosine decay from $\eta_0$ to $\eta_{\min}$ over `tMax` steps (clamped at $\eta_{\min}$ thereafter).
+- `WarmupScheduler(optimizer, warmupSteps, afterWarmup, startFactor)` — linear ramp from `startFactor * baseLr` to `baseLr` over `warmupSteps`, then delegates seamlessly to any wrapped `BaseStepScheduler`.
+- `ReduceLROnPlateau(optimizer, factor, patience, minDelta, minLr, cooldown)` — metric-driven decay (`step(valLoss)`) when validation loss stalls.
+
+Gradient clipping ([source/nnet/optimizers/grad-clipping.hpp](./source/nnet/optimizers/grad-clipping.hpp)) operates directly over `network.namedParameters()` and plugs into `NetworkTrainer` via `setPostBackwardHook(...)`:
+
+- `computeGradNorm(network)` — overflow-safe scaled global $\ell_2$ gradient norm.
+- `clipGradNorm(network, maxNorm)` — rescales all gradients uniformly when $\|\mathbf{g}\|_2 > \text{maxNorm}$ (preserving direction) and returns the pre-clip norm.
+- `clipGradValue(network, maxAbs)` — clamps each gradient entry to $[-\text{maxAbs}, \text{maxAbs}]$.
+
+```cpp
+nnet::AdamOptimizer<Traits> opt(3e-3);
+nnet::WarmupScheduler<Traits> sched(
+    opt, 10, std::make_unique<nnet::CosineAnnealingLR<Traits>>(opt, 90, 1e-5), 0.1);
+nnet::NetworkTrainer<Traits, nnet::MSELoss> trainer(net, opt);
+trainer.setPostBackwardHook([](nnet::NeuralNetwork<Traits>& n) {
+    (void)nnet::clipGradNorm(n, 5.0);
+});
+```
+
 ### Training: Epoch & Online Learning
 
-`nnet::NetworkTrainer<Traits, LossFun>` ([source/nnet/networks/network-trainer.hpp](./source/nnet/networks/network-trainer.hpp)) is decoupled from data handlers, file I/O, and console output, supporting both epoch loops and incremental online updates:
+`nnet::NetworkTrainer<Traits, LossFun>` ([source/nnet/networks/network-trainer.hpp](./source/nnet/networks/network-trainer.hpp)) is decoupled from data handlers, file I/O, and console output, supporting both epoch loops and incremental online updates (plus optional `setPostBackwardHook` for gradient clipping):
 
 ```cpp
 nnet::AdamOptimizer<Traits> opt(0.01);
@@ -185,6 +217,12 @@ double sampleLoss = trainer.trainSample(xVec, yVec);
 std::mt19937 rng(42U);
 double epochLoss = trainer.trainEpoch(dataset, /*batchSize=*/32, rng);
 ```
+
+### Evaluation Metrics, Validation Splits & Early Stopping
+
+- **Metrics** ([source/nnet/evaluation/metrics.hpp](./source/nnet/evaluation/metrics.hpp)): Eigen-expression-friendly `accuracy`, `confusionMatrix` (rows = true class, cols = predicted class; works for both multiclass and binary), `r2Score`, `mae`, `rmse`, and `packDataset`.
+- **Train/Validation Split** ([source/nnet/data-handlers/dataset-split.hpp](./source/nnet/data-handlers/dataset-split.hpp)): Seeded deterministic `trainValidationSplit` and `trainValidationSplitIndices`.
+- **Early Stopping** ([source/nnet/evaluation/early-stopping.hpp](./source/nnet/evaluation/early-stopping.hpp)): `EarlyStopping<Traits>(patience, minDelta, checkpointPath)` captures best weights in memory, optionally writes the best Safetensors model or full training checkpoint to disk, and restores best weights via `restoreBestWeights(net)`.
 
 ### Data Handlers
 
@@ -204,12 +242,13 @@ NNet replaces Boost.Serialization with a spec-compliant **Safetensors** implemen
    auto pred = loaded.predict(x);
    ```
 
-2. **Full Training Checkpoints** (model architecture + weights **plus** optimizer velocities, adaptive moments, and step counter for seamless resumable or online learning):
+2. **Full Training Checkpoints** (model architecture + weights **plus** optimizer velocities, adaptive moments, step counter, and optional learning-rate scheduler metadata for seamless resumable or online learning):
    ```cpp
-   nnet::saveCheckpoint(net, opt, "checkpoint.safetensors", {{"epoch", "10"}});
+   nnet::saveCheckpoint(net, opt, sched, "checkpoint.safetensors", {{"epoch", "10"}});
 
    nnet::AdamOptimizer<Traits> resumedOpt(0.001);
-   auto resumedNet = nnet::loadCheckpointModel<Traits>("checkpoint.safetensors", resumedOpt);
+   nnet::CosineAnnealingLR<Traits> resumedSched(resumedOpt, 100, 1e-5);
+   auto resumedNet = nnet::loadCheckpointModel<Traits>("checkpoint.safetensors", resumedOpt, resumedSched);
    ```
 
 3. **Python / PyTorch Interoperability:** Saved files follow the standard Safetensors format and PyTorch `[out_features, in_features]` row-major tensor layout, so they can be inspected or loaded directly from Python:
@@ -224,29 +263,30 @@ NNet replaces Boost.Serialization with a spec-compliant **Safetensors** implemen
 
 ## Testing & Numerical Verification
 
-The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 38 tests via `ctest` and `nix flake check`:
+The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 52 tests via `ctest` and `nix flake check`:
 
-- [test_activations.cpp](./tests/gtest/test_activations.cpp) — central finite-difference VJP checks for all 11 activations, `PReLU` $\partial L / \partial \alpha$ gradient check, and extreme-value overflow stability.
+- [test_activations.cpp](./tests/gtest/test_activations.cpp) — central finite-difference VJP checks for all 13 activations (including `SiLU` and `Sin`/SIREN), `PReLU` $\partial L / \partial \alpha$ gradient check, and extreme-value overflow stability.
 - [test_losses.cpp](./tests/gtest/test_losses.cpp) — finite-difference gradient checks and boundary-clamping safety for all 4 loss functions.
-- [test_layers_and_init.cpp](./tests/gtest/test_layers_and_init.cpp) — `FullyConnectedLayer` and deep multi-layer end-to-end finite-difference checks over all parameters and inputs, plus Glorot/He statistical variance verification.
+- [test_layers_and_init.cpp](./tests/gtest/test_layers_and_init.cpp) — `FullyConnectedLayer` and deep multi-layer end-to-end finite-difference checks over all parameters and inputs, plus Glorot, He, and SIREN initializer variance/bound verification.
 - [test_optimizers.cpp](./tests/gtest/test_optimizers.cpp) — exact 2-step analytical checks for all 7 optimizers, AdamW bias exclusion, and Nesterov RAII exception rollback.
+- [test_schedulers_and_clipping.cpp](./tests/gtest/test_schedulers_and_clipping.cpp) — exact LR trajectories for `StepLR`, `ExponentialLR`, `CosineAnnealingLR`, `WarmupScheduler` composition, and `ReduceLROnPlateau` (plus metadata resume parity), overflow-safe `clipGradNorm`, `clipGradValue`, and `NetworkTrainer` post-backward hook exception safety.
+- [test_evaluation_and_early_stopping.cpp](./tests/gtest/test_evaluation_and_early_stopping.cpp) — multiclass & binary `accuracy` / `confusionMatrix`, `r2Score` / `mae` / `rmse`, deterministic `trainValidationSplit`, `EarlyStopping` trigger/restore/best-checkpoint behavior, and end-to-end SIREN 2D field convergence.
 - [test_training_and_convergence.cpp](./tests/gtest/test_training_and_convergence.cpp) — deterministic linear regression, XOR, 3-class `ReLU` + `LogSoftMax`, trainable `PReLU` slope recovery, exact epoch averaging, online `trainSample`, and `ProgressBar` safety.
-- [test_safetensors.cpp](./tests/gtest/test_safetensors.cpp) — raw Safetensors wire-format byte check, `F32`/`F64` round-trips, bitwise-identical mid-training resume for AdamW & Nesterov, and corrupt-file rejection.
+- [test_safetensors.cpp](./tests/gtest/test_safetensors.cpp) — raw Safetensors wire-format byte check, `F32`/`F64` round-trips (including `SiLU` and `Sin` $\omega_0$), bitwise-identical mid-training resume for AdamW, Nesterov, and LR schedulers, strong exception safety, and corrupt-file rejection.
 - [test_data_handlers.cpp](./tests/gtest/test_data_handlers.cpp) — CSV regression and synthetic MNIST IDX3/IDX1 binary parsing tests.
 
 ---
 
 ## Roadmap
 
-- Completed in v2.0:
+- Completed in v2.0 + Phase 4 ergonomics:
   - ~~Modernize to C++20 concepts, batched Eigen operations, and `ParameterView`~~
   - ~~Reproducible Nix flake (`flake.nix` + `package.nix`) and target-based CMake~~
-  - ~~Safetensors model and stateful optimizer checkpointing (resumable / online training)~~
-  - ~~Adam / AdamW and bias-excluded weight regularization~~
+  - ~~Safetensors model, optimizer, and LR-scheduler checkpointing (resumable / online training)~~
+  - ~~Adam / AdamW, bias-excluded weight regularization, composable LR schedulers, and gradient clipping~~
+  - ~~Evaluation metrics (`accuracy`, `confusionMatrix`, `r2Score`, `mae`, `rmse`), train/val split, `EarlyStopping`, and scientific-ML activations (`SiLU`, SIREN `Sin` + `SirenInitializer`)~~
   - ~~Comprehensive exception handling and numerical finite-difference test suite~~
-- Planned:
-  - Additional layers: Dropout, LayerNorm, BatchNorm, Conv2D
-  - Learning-rate schedulers (cosine annealing, warmup, step decay)
-  - Sequence / generative architectures (RNN/LSTM, Autoencoders, Attention)
-  - Parallel / GPU backend acceleration (OpenMP / CUDA)
-  - Evaluation utilities (confusion matrix, learning-curve export)
+- Planned (see [docs/roadmap.md](./docs/roadmap.md)):
+  - Normalization, regularization, and residual blocks: `LayerNorm`, `BatchNorm1d` (with non-trainable `buffers()`), `Dropout`, `ResidualBlock`
+  - Pragmatic `im2col` `Conv2D`, `MaxPool2D`, `AvgPool2D`
+  - Arbitrary-rank `Tensor<T>` and reverse-mode autodiff DAG (Phase 5)
