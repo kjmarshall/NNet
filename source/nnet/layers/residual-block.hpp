@@ -226,7 +226,7 @@ template <NumericTraitsLike NumericTraitsType> class ResidualBlock final : publi
     }
 
   private:
-    static std::size_t validateAndExtractInputs(std::vector<BaseLayerPtr> const& blockLayers) {
+    static void validateBlockLayers(std::vector<BaseLayerPtr> const& blockLayers) {
         if (blockLayers.empty()) {
             throw std::invalid_argument("ResidualBlock requires at least one inner layer");
         }
@@ -239,10 +239,15 @@ template <NumericTraitsLike NumericTraitsType> class ResidualBlock final : publi
                                             std::to_string(i));
             }
         }
+    }
+
+    static std::size_t validateAndExtractInputs(std::vector<BaseLayerPtr> const& blockLayers) {
+        validateBlockLayers(blockLayers);
         return blockLayers.front()->numInputs();
     }
 
     static std::size_t validateAndExtractOutputs(std::vector<BaseLayerPtr> const& blockLayers) {
+        validateBlockLayers(blockLayers);
         return blockLayers.back()->numOutputs();
     }
 
