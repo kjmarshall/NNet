@@ -52,10 +52,10 @@ The v2.0 design assumes:
 2. **Strictly sequential topology** (`Layer 0 -> Layer 1 -> ... -> Layer K`). Non-sequential graphs—ResNets with multi-input merges, U-Net skip connections, multi-head attention, GANs, Siamese networks, physics-informed losses with spatial derivatives, or custom implicit-solver nodes—require explicit DAG routing rather than a linear `std::vector<BaseLayer>`.
 
 ### Proposed 3-Layer Architecture
-1. **N-D `Tensor<T>` Core:**
-   - Contiguous shared buffer (`std::shared_ptr<Storage<T>>`) + `shape`, `strides`, and `offset` supporting zero-copy `view`/`reshape`/`permute`/`slice` and NumPy-style broadcasting.
-   - Core primitives backed by Eigen/BLAS: elementwise ops, reductions along arbitrary axes, batched `matmul`, general tensor contraction (`einsum`), `im2col`/`col2im`, and stable `softmax`/`log_softmax`.
-2. **Reverse-Mode Autodiff Engine (Dynamic Tape / DAG):**
+1. **N-D `Tensor<T>` Core *(implemented — Phase 5A)*:**
+   - Contiguous shared buffer (`std::shared_ptr<TensorStorage<T>>`) + `shape`, signed `strides`, and `offset` supporting zero-copy `view`/`reshape`/`permute`/`slice`/`select` and NumPy-style `broadcastTo` ([source/nnet/tensor/tensor.hpp](../source/nnet/tensor/tensor.hpp)).
+   - Core primitives backed by Eigen/BLAS: broadcasted elementwise ops, arbitrary-axis & multi-axis reductions, batched `matmul` (zero-copy row- and column-major Eigen GEMM), general tensor contraction (`einsum` lowered to Eigen GEMM), `im2col`/`col2im`, axis-generalized `softmax`/`logSoftmax`, and native N-D Safetensors serialization (`packTensor`/`unpackTensor`).
+2. **Reverse-Mode Autodiff Engine (Dynamic Tape / DAG) *(planned — Phase 5B)*:**
    - Each differentiable `Tensor` operation records a lightweight `GradFn` node referencing its input tensors, saved forward context, and a local vector–Jacobian product (VJP) function.
    - Calling `loss.backward()` performs a reverse topological sort over the recorded DAG and accumulates gradients into leaf parameter tensors.
    - Supports **custom fused VJP / adjoint nodes** (e.g., fused `LogSoftMax + NLL`, or an implicit linear-system adjoint $\partial L / \partial A$ for $A x = b$ without differentiating through GMRES iterations).

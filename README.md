@@ -23,6 +23,7 @@ Mathematical derivations for batched backpropagation, activation vector-Jacobian
   - [Training: Epoch & Online Learning](#training-epoch--online-learning)
   - [Evaluation Metrics, Validation Splits & Early Stopping](#evaluation-metrics-validation-splits--early-stopping)
   - [Data Handlers & Feature Standardization](#data-handlers--feature-standardization)
+  - [Arbitrary-Rank Tensor Engine (`Tensor<T>`)](#arbitrary-rank-tensor-engine-tensort)
 - [Checkpointing & Safetensors Interoperability](#checkpointing--safetensors-interoperability)
 - [Benchmarks](#benchmarks)
 - [Testing & Numerical Verification](#testing--numerical-verification)
@@ -237,6 +238,22 @@ double epochLoss = trainer.trainEpoch(dataset, /*batchSize=*/32, rng, /*onBatch=
 - `MNISTDataHandler<Traits>` — endian-safe IDX3/IDX1 binary parser (works drop-in for MNIST and Fashion-MNIST) with bounds validation and `[0, 1]` pixel normalization enabled by default.
 - `StandardScaler<Traits>` ([source/nnet/data-handlers/standard-scaler.hpp](./source/nnet/data-handlers/standard-scaler.hpp)) — per-feature z-score standardization (`fit`, `transform`, `inverseTransform`, `fitInputs`/`transformInputs`/`fitTargets`/`transformTargets`, zero-variance safety, and JSON `toJson()`/`fromJson()` serialization for Safetensors metadata).
 
+### Arbitrary-Rank Tensor Engine (`Tensor<T>`)
+
+Alongside the rank-2 `BaseLayer` stack, NNet provides a row-major, Eigen-backed N-D tensor core (0-D scalars through arbitrary rank) as the foundation for Phase 5 dynamic autograd and scientific-ML / spatial operators:
+
+- **Core container & views** ([source/nnet/tensor/tensor.hpp](./source/nnet/tensor/tensor.hpp)): `nnet::Tensor<T>` backed by shared `TensorStorage<T>` (`std::shared_ptr`) with `shape`, signed `strides`, and `offset`. Supports zero-copy `view`, `reshape` (with `-1` inference), `permute`, `transpose`, `matrixTranspose`, `squeeze`, `unsqueeze`, `slice` (start/stop/step including negative reversal), `select`, NumPy-style `broadcastTo`, `contiguous`, `clone`, and Eigen interop (`fromEigen`, `toEigenMatrix`, `toEigenVector`).
+- **Eigen-backed ops** ([source/nnet/tensor/tensor-ops.hpp](./source/nnet/tensor/tensor-ops.hpp)): broadcasted elementwise arithmetic and unary activations (`sigmoid`, `relu`, `silu`, `gelu`, `clamp`, ...), arbitrary-axis and multi-axis reductions (`sum`, `mean`, `max`, `min`, `var`, `stdDev`, `argmax`), axis-generalized numerically stable `softmax` / `logSoftmax`, broadcasted N-D batched `matmul` (zero-copy row- and column-major Eigen GEMM), `concat`, and `stack`.
+- **General Einstein summation** ([source/nnet/tensor/einsum.hpp](./source/nnet/tensor/einsum.hpp)): `nnet::einsum(equation, operands...)` supporting explicit (`"bhqd,bhkd->bhqk"`), implicit (`"ij,jk"`), ellipsis broadcasting (`"...ij,...jk->...ik"`), repeated indices (trace/diagonal), and multi-operand contractions lowered to Eigen GEMM (covering multi-head attention as well as higher-order rank 3–6 physics/BEM/FMM/CAD contractions).
+- **Spatial unfolding & adjoint** ([source/nnet/tensor/im2col.hpp](./source/nnet/tensor/im2col.hpp)): `im2col` / `col2im` for 4-D NCHW tensors `[N, C, H, W]` with configurable kernel, stride, padding, and dilation.
+- **Native N-D Safetensors** ([source/nnet/serialization/safetensors.hpp](./source/nnet/serialization/safetensors.hpp)): `nnet::safetensors::packTensor` and `unpackTensor<T>` serialize 0-D through N-D tensors directly in little-endian row-major Safetensors format.
+
+```cpp
+auto q = nnet::Tensor<double>::ones({2, 4, 8, 16});
+auto k = nnet::Tensor<double>::ones({2, 4, 8, 16});
+auto attnScores = nnet::softmax(nnet::einsum("bhqd,bhkd->bhqk", q, k) / 4.0, /*axis=*/-1);
+```
+
 ---
 
 ## Checkpointing & Safetensors Interoperability
@@ -302,7 +319,7 @@ Reproduce with the installed benchmark binaries (`nix build`):
 
 ## Testing & Numerical Verification
 
-The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 61 tests via `ctest` and `nix flake check`:
+The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 70 tests via `ctest` and `nix flake check`:
 
 - [test_activations.cpp](./tests/gtest/test_activations.cpp) — central finite-difference VJP checks for all 13 activations (including `SiLU` and `Sin`/SIREN), `PReLU` $\partial L / \partial \alpha$ gradient check, and extreme-value overflow stability.
 - [test_losses.cpp](./tests/gtest/test_losses.cpp) — finite-difference gradient checks and boundary-clamping safety for all 4 loss functions.
@@ -314,6 +331,8 @@ The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 61 tests via `ctes
 - [test_training_and_convergence.cpp](./tests/gtest/test_training_and_convergence.cpp) — deterministic linear regression, XOR, 3-class `ReLU` + `LogSoftMax`, trainable `PReLU` slope recovery, exact epoch averaging (including `dropLast`), online `trainSample`, and `ProgressBar` safety.
 - [test_safetensors.cpp](./tests/gtest/test_safetensors.cpp) — raw Safetensors wire-format byte check, `F32`/`F64` round-trips (including `SiLU` and `Sin` $\omega_0$), bitwise-identical mid-training resume for AdamW, Nesterov, and LR schedulers, strong exception safety, and corrupt-file rejection.
 - [test_data_handlers.cpp](./tests/gtest/test_data_handlers.cpp) — CSV regression (including header skipping and NaN rejection), `StandardScaler` fit/transform/inverse/JSON tests, end-to-end binary classification with `BinaryCrossEntropyLoss`, and synthetic MNIST IDX3/IDX1 binary parsing tests.
+- [test_tensor.cpp](./tests/gtest/test_tensor.cpp) — 0-D through 6-D `Tensor<T>` factories, zero-copy view/permute/slice/negative-step/broadcast aliasing, `view` vs. `reshape` stride compatibility, Eigen interop, and native N-D Safetensors wire round-trips.
+- [test_tensor_ops_and_einsum.cpp](./tests/gtest/test_tensor_ops_and_einsum.cpp) — broadcasted arithmetic and activations, arbitrary-axis reductions and `softmax`/`logSoftmax` shift stability, batched `matmul`, GEMM-backed `einsum` (attention, ellipsis, rank-3 Stresslet, rank-4 elasticity, rank-6 M2L, 4-operand trivariate B-spline), and `im2col`/`col2im` Conv2D + exact inner-product adjoint identity.
 
 ---
 
@@ -326,7 +345,7 @@ The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 61 tests via `ctes
   - ~~Adam / AdamW, bias-excluded weight regularization, composable LR schedulers, and gradient clipping~~
   - ~~Evaluation metrics (`accuracy`, `confusionMatrix`, `r2Score`, `mae`, `rmse`), train/val split, `EarlyStopping`, and scientific-ML activations (`SiLU`, SIREN `Sin` + `SirenInitializer`)~~
   - ~~Normalization, regularization, and residual blocks: `LayerNormLayer`, `BatchNorm1dLayer` (with non-trainable `buffers()` persisted in Safetensors), `DropoutLayer`, and `ResidualBlock`~~
+  - ~~Arbitrary-rank N-D `Tensor<T>` engine with zero-copy views, broadcasting, batched `matmul`, GEMM-backed `einsum`, `im2col`/`col2im`, and native N-D Safetensors (Phase 5A)~~
   - ~~Comprehensive exception handling and numerical finite-difference test suite~~
 - Planned (see [docs/roadmap.md](./docs/roadmap.md)):
-  - Pragmatic `im2col` `Conv2D`, `MaxPool2D`, `AvgPool2D`
-  - Arbitrary-rank `Tensor<T>` and reverse-mode autodiff DAG (Phase 5)
+  - Dynamic computation graph (DAG), reverse-mode automatic differentiation, custom VJP/adjoint nodes, and composable `Module` layers over `Tensor<T>` (Phase 5B)
