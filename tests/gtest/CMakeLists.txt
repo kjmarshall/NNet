@@ -8,6 +8,8 @@ add_executable(nnet-tests
     test_optimizers.cpp
     test_safetensors.cpp
     test_schedulers_and_clipping.cpp
+    test_tensor.cpp
+    test_tensor_ops_and_einsum.cpp
     test_training_and_convergence.cpp
 )
 

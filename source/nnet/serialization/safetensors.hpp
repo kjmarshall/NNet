@@ -1,5 +1,6 @@
 #pragma once
 
+#include "tensor/tensor.hpp"
 #include "utils/concepts.hpp"
 
 #include <array>
@@ -10,6 +11,7 @@
 #include <Eigen/Core>
 #include <filesystem>
 #include <iosfwd>
+#include <limits>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -162,6 +164,58 @@ template <FloatingScalar NumericType>
                                          static_cast<Eigen::Index>(record.shape[1]));
     }
     throw std::invalid_argument("Expected 1D or 2D tensor when unpacking into Eigen matrix");
+}
+
+/**
+ * Packs an arbitrary-rank (0-D through N-D) Tensor<T> into a row-major little-endian
+ * Safetensors TensorRecord (interoperable with NumPy/PyTorch/Hugging Face safetensors).
+ */
+template <FloatingScalar NumericType> [[nodiscard]] TensorRecord packTensor(Tensor<NumericType> const& tensor) {
+    const Tensor<NumericType> contiguous = tensor.contiguous();
+    const std::size_t n = contiguous.numel();
+    if (n > std::numeric_limits<std::size_t>::max() / sizeof(NumericType)) {
+        throw std::overflow_error("packTensor byte size overflow");
+    }
+
+    TensorRecord record;
+    record.dtype = dtypeOf<NumericType>();
+    record.shape = contiguous.shape();
+    record.bytes.resize(n * sizeof(NumericType));
+
+    NumericType const* src = contiguous.data();
+    std::size_t byteOffset = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        details::writeLittleEndianScalar<NumericType>(record.bytes.data() + byteOffset, src[i]);
+        byteOffset += sizeof(NumericType);
+    }
+    return record;
+}
+
+/**
+ * Unpacks an arbitrary-rank (0-D through N-D) row-major little-endian Safetensors
+ * TensorRecord into a contiguous Tensor<T>.
+ */
+template <FloatingScalar NumericType> [[nodiscard]] Tensor<NumericType> unpackTensor(TensorRecord const& record) {
+    if (record.dtype != dtypeOf<NumericType>()) {
+        throw std::invalid_argument("Tensor dtype mismatch: expected " +
+                                    std::string(dtypeToString(dtypeOf<NumericType>())) + ", got " +
+                                    std::string(dtypeToString(record.dtype)));
+    }
+    const std::size_t n = record.numElements();
+    if (n > std::numeric_limits<std::size_t>::max() / sizeof(NumericType)) {
+        throw std::overflow_error("unpackTensor byte size overflow");
+    }
+    if (record.bytes.size() != n * sizeof(NumericType)) {
+        throw std::invalid_argument("Tensor byte payload length does not match shape and dtype");
+    }
+
+    std::vector<NumericType> values(n);
+    std::size_t byteOffset = 0;
+    for (std::size_t i = 0; i < n; ++i) {
+        values[i] = details::readLittleEndianScalar<NumericType>(record.bytes.data() + byteOffset);
+        byteOffset += sizeof(NumericType);
+    }
+    return Tensor<NumericType>::fromVector(std::move(values), record.shape);
 }
 
 } // namespace nnet::safetensors
