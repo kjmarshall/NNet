@@ -66,11 +66,31 @@ struct ParsedEinsum {
 };
 
 [[nodiscard]] inline ParsedEinsum parseEinsumEquation(std::string_view equation) {
+    // Strip whitespace while forbidding whitespace from splitting multi-char tokens ('->' and '...').
     std::string cleaned;
     cleaned.reserve(equation.size());
-    for (char ch : equation) {
-        if (ch != ' ' && ch != '\t') {
+    std::size_t idx = 0;
+    while (idx < equation.size()) {
+        const char ch = equation[idx];
+        if (ch == ' ' || ch == '\t') {
+            ++idx;
+            continue;
+        }
+        if (ch == '-') {
+            if (idx + 1 >= equation.size() || equation[idx + 1] != '>') {
+                throw std::invalid_argument("einsum: expected '->' arrow token without embedded whitespace");
+            }
+            cleaned.append("->");
+            idx += 2;
+        } else if (ch == '.') {
+            if (idx + 2 >= equation.size() || equation[idx + 1] != '.' || equation[idx + 2] != '.') {
+                throw std::invalid_argument("einsum: expected contiguous '...' ellipsis token");
+            }
+            cleaned.append("...");
+            idx += 3;
+        } else {
             cleaned.push_back(ch);
+            ++idx;
         }
     }
 
@@ -127,8 +147,10 @@ collapseDuplicateLabels(Tensor<T> const& tensor, std::vector<EinsumLabel> const&
             if (newShape[pos] != tensor.shape()[i]) {
                 throw std::invalid_argument("einsum: mismatched sizes on repeated label");
             }
-            // Diagonal index k visits offset + k * (s_0 + s_1 + ...).
-            newStrides[pos] += tensor.strides()[i];
+            // Diagonal index k visits offset + k * (s_0 + s_1 + ...); skip stride math on empty tensors.
+            if (!tensor.empty()) {
+                newStrides[pos] += tensor.strides()[i];
+            }
         }
     }
 
@@ -236,37 +258,33 @@ template <FloatingScalar T>
         return t.shape()[static_cast<std::size_t>(it - lbls.begin())];
     };
 
-    std::size_t batchSize = 1;
     Shape batchShape;
     batchShape.reserve(batchLabels.size());
     for (EinsumLabel lbl : batchLabels) {
-        const std::size_t d = dimOf(a, aLabels, lbl);
-        batchShape.push_back(d);
-        batchSize *= d;
+        batchShape.push_back(dimOf(a, aLabels, lbl));
     }
+    const std::size_t batchSize = checkedProduct(batchShape);
 
-    std::size_t mSize = 1;
     Shape freeAShape;
     freeAShape.reserve(freeALabels.size());
     for (EinsumLabel lbl : freeALabels) {
-        const std::size_t d = dimOf(a, aLabels, lbl);
-        freeAShape.push_back(d);
-        mSize *= d;
+        freeAShape.push_back(dimOf(a, aLabels, lbl));
     }
+    const std::size_t mSize = checkedProduct(freeAShape);
 
-    std::size_t nSize = 1;
     Shape freeBShape;
     freeBShape.reserve(freeBLabels.size());
     for (EinsumLabel lbl : freeBLabels) {
-        const std::size_t d = dimOf(b, bLabels, lbl);
-        freeBShape.push_back(d);
-        nSize *= d;
+        freeBShape.push_back(dimOf(b, bLabels, lbl));
     }
+    const std::size_t nSize = checkedProduct(freeBShape);
 
-    std::size_t kSize = 1;
+    Shape contractShape;
+    contractShape.reserve(contractLabels.size());
     for (EinsumLabel lbl : contractLabels) {
-        kSize *= dimOf(a, aLabels, lbl);
+        contractShape.push_back(dimOf(a, aLabels, lbl));
     }
+    const std::size_t kSize = checkedProduct(contractShape);
 
     std::vector<EinsumLabel> aOrder;
     aOrder.reserve(batchLabels.size() + freeALabels.size() + contractLabels.size());
@@ -503,6 +521,7 @@ template <FloatingScalar T>
         if (workTensors.size() == 2) {
             bestInter = outLabels;
         } else {
+            bool hasBest = false;
             std::size_t bestCost = std::numeric_limits<std::size_t>::max();
             for (std::size_t p = 0; p < workTensors.size(); ++p) {
                 for (std::size_t q = p + 1; q < workTensors.size(); ++q) {
@@ -516,7 +535,8 @@ template <FloatingScalar T>
                         }
                         cost *= d;
                     }
-                    if (cost < bestCost) {
+                    if (!hasBest || cost < bestCost) {
+                        hasBest = true;
                         bestCost = cost;
                         bestP = p;
                         bestQ = q;

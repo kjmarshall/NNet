@@ -53,6 +53,21 @@ TEST(TensorCore, FactoriesScalarsEmptyAndEigenInterop) {
     EXPECT_DOUBLE_EQ(lin.at(2), 0.0);
     EXPECT_DOUBLE_EQ(lin.at(4), 1.0);
 
+    // Extreme-span linspace and float arange must not overflow intermediate (end - start).
+    const auto extremeLin = nnet::Tensor<double>::linspace(-1e308, 1e308, 3);
+    EXPECT_DOUBLE_EQ(extremeLin.at(0), -1e308);
+    EXPECT_DOUBLE_EQ(extremeLin.at(1), 0.0);
+    EXPECT_DOUBLE_EQ(extremeLin.at(2), 1e308);
+    const auto extremeFloatArange = nnet::Tensor<float>::arange(-2e38F, 2e38F, 1e38F);
+    ASSERT_EQ(extremeFloatArange.shape(), (nnet::Shape{4}));
+    EXPECT_FLOAT_EQ(extremeFloatArange.at(0), -2e38F);
+    EXPECT_FLOAT_EQ(extremeFloatArange.at(2), 0.0F);
+
+    // 0-D scalar flatten validates startAxis/endAxis rather than silently ignoring out-of-range axes.
+    EXPECT_EQ(s.flatten(0, 0).shape(), (nnet::Shape{1}));
+    EXPECT_THROW((void)s.flatten(2, 3), std::out_of_range);
+    EXPECT_THROW((void)s.flatten(-2, 0), std::out_of_range);
+
     const auto id = nnet::Tensor<double>::eye(3, 4);
     EXPECT_EQ(id.shape(), (nnet::Shape{3, 4}));
     for (std::size_t r = 0; r < 3; ++r) {
@@ -177,7 +192,16 @@ TEST(TensorCore, SlicingNegativeStepsSelectAndBroadcasting) {
     const auto hugeStep = mat.slice({nnet::Slice{0, 1, std::numeric_limits<std::ptrdiff_t>::max()}});
     EXPECT_EQ(hugeStep.shape(), (nnet::Shape{1, 5}));
     EXPECT_DOUBLE_EQ(hugeStep.at(0, 4), 4.0);
+    const auto minNegStep =
+        mat.slice({nnet::Slice{std::nullopt, std::nullopt, std::numeric_limits<std::ptrdiff_t>::min()}});
+    EXPECT_EQ(minNegStep.shape(), (nnet::Shape{1, 5}));
+    EXPECT_DOUBLE_EQ(minNegStep.at(0, 0), 15.0);
     EXPECT_THROW((void)mat.slice({nnet::Slice{0, 2, 0}}), std::invalid_argument);
+
+    // allClose validates tolerances and handles non-contiguous broadcast views without copies.
+    EXPECT_THROW((void)nnet::allClose(mat, mat, -1e-5, 1e-8), std::invalid_argument);
+    EXPECT_THROW((void)nnet::allClose(mat, mat, 1e-5, std::numeric_limits<double>::quiet_NaN()), std::invalid_argument);
+    EXPECT_TRUE(nnet::allClose(rev, rev.clone(), 1e-12, 1e-12));
 
     // select() with negative axis/index.
     const auto lastCol = mat.select(-1, -1);

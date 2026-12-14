@@ -64,6 +64,49 @@ namespace tensor::details {
     return {outH, outW};
 }
 
+/// Shared receptive-field index visitor guaranteeing exact im2col/col2im adjoint symmetry by construction.
+template <typename VisitFn>
+void forEachIm2ColIndex(std::size_t batch, std::size_t channels, std::size_t inH, std::size_t inW, std::size_t outH,
+                        std::size_t outW, Conv2DParams const& params, VisitFn&& visit) {
+    const std::size_t patchSize = params.kernelH * params.kernelW;
+    const std::size_t colRows = channels * patchSize;
+    const std::size_t colCols = outH * outW;
+    const std::size_t imgBatchStride = channels * inH * inW;
+    const std::size_t imgChannelStride = inH * inW;
+    const std::size_t colBatchStride = colRows * colCols;
+
+    for (std::size_t n = 0; n < batch; ++n) {
+        const std::size_t imgBatchOff = n * imgBatchStride;
+        const std::size_t colBatchOff = n * colBatchStride;
+        for (std::size_t c = 0; c < channels; ++c) {
+            const std::size_t imgChanOff = imgBatchOff + c * imgChannelStride;
+            for (std::size_t kh = 0; kh < params.kernelH; ++kh) {
+                for (std::size_t kw = 0; kw < params.kernelW; ++kw) {
+                    const std::size_t colRowOff =
+                        colBatchOff + ((c * patchSize) + (kh * params.kernelW) + kw) * colCols;
+                    for (std::size_t oh = 0; oh < outH; ++oh) {
+                        const auto ih = static_cast<std::ptrdiff_t>(oh * params.strideH + kh * params.dilationH) -
+                                        static_cast<std::ptrdiff_t>(params.padH);
+                        if (ih < 0 || static_cast<std::size_t>(ih) >= inH) {
+                            continue;
+                        }
+                        const std::size_t imgRowOff = imgChanOff + static_cast<std::size_t>(ih) * inW;
+                        const std::size_t colOutRowOff = colRowOff + oh * outW;
+                        for (std::size_t ow = 0; ow < outW; ++ow) {
+                            const auto iw = static_cast<std::ptrdiff_t>(ow * params.strideW + kw * params.dilationW) -
+                                            static_cast<std::ptrdiff_t>(params.padW);
+                            if (iw < 0 || static_cast<std::size_t>(iw) >= inW) {
+                                continue;
+                            }
+                            visit(imgRowOff + static_cast<std::size_t>(iw), colOutRowOff + ow);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
 } // namespace tensor::details
 
 /**
@@ -102,43 +145,9 @@ template <FloatingScalar T> [[nodiscard]] Tensor<T> im2col(Tensor<T> const& inpu
     const Tensor<T> src = input.contiguous();
     T const* srcData = src.data();
     T* dstData = out.data();
-    const std::size_t srcBatchStride = channels * inH * inW;
-    const std::size_t srcChannelStride = inH * inW;
-    const std::size_t dstBatchStride = colRows * colCols;
-
-    for (std::size_t n = 0; n < batch; ++n) {
-        T const* batchIn = srcData + n * srcBatchStride;
-        T* batchOut = dstData + n * dstBatchStride;
-
-        for (std::size_t c = 0; c < channels; ++c) {
-            T const* chanIn = batchIn + c * srcChannelStride;
-            for (std::size_t kh = 0; kh < params.kernelH; ++kh) {
-                for (std::size_t kw = 0; kw < params.kernelW; ++kw) {
-                    const std::size_t colRow = (c * patchSize) + (kh * params.kernelW) + kw;
-                    T* dstRow = batchOut + colRow * colCols;
-
-                    for (std::size_t oh = 0; oh < outH; ++oh) {
-                        const auto ih = static_cast<std::ptrdiff_t>(oh * params.strideH + kh * params.dilationH) -
-                                        static_cast<std::ptrdiff_t>(params.padH);
-                        if (ih < 0 || static_cast<std::size_t>(ih) >= inH) {
-                            continue;
-                        }
-                        const std::size_t inRowOffset = static_cast<std::size_t>(ih) * inW;
-                        const std::size_t outRowOffset = oh * outW;
-
-                        for (std::size_t ow = 0; ow < outW; ++ow) {
-                            const auto iw = static_cast<std::ptrdiff_t>(ow * params.strideW + kw * params.dilationW) -
-                                            static_cast<std::ptrdiff_t>(params.padW);
-                            if (iw < 0 || static_cast<std::size_t>(iw) >= inW) {
-                                continue;
-                            }
-                            dstRow[outRowOffset + ow] = chanIn[inRowOffset + static_cast<std::size_t>(iw)];
-                        }
-                    }
-                }
-            }
-        }
-    }
+    tensor::details::forEachIm2ColIndex(
+        batch, channels, inH, inW, outH, outW, params,
+        [srcData, dstData](std::size_t imgIdx, std::size_t colIdx) { dstData[colIdx] = srcData[imgIdx]; });
     return out;
 }
 
@@ -179,43 +188,9 @@ template <FloatingScalar T>
     const Tensor<T> src = cols.contiguous();
     T const* srcData = src.data();
     T* dstData = out.data();
-    const std::size_t srcBatchStride = colRows * colCols;
-    const std::size_t dstBatchStride = channels * inH * inW;
-    const std::size_t dstChannelStride = inH * inW;
-
-    for (std::size_t n = 0; n < batch; ++n) {
-        T const* batchIn = srcData + n * srcBatchStride;
-        T* batchOut = dstData + n * dstBatchStride;
-
-        for (std::size_t c = 0; c < channels; ++c) {
-            T* chanOut = batchOut + c * dstChannelStride;
-            for (std::size_t kh = 0; kh < params.kernelH; ++kh) {
-                for (std::size_t kw = 0; kw < params.kernelW; ++kw) {
-                    const std::size_t colRow = (c * patchSize) + (kh * params.kernelW) + kw;
-                    T const* srcRow = batchIn + colRow * colCols;
-
-                    for (std::size_t oh = 0; oh < outH; ++oh) {
-                        const auto ih = static_cast<std::ptrdiff_t>(oh * params.strideH + kh * params.dilationH) -
-                                        static_cast<std::ptrdiff_t>(params.padH);
-                        if (ih < 0 || static_cast<std::size_t>(ih) >= inH) {
-                            continue;
-                        }
-                        const std::size_t outRowOffset = static_cast<std::size_t>(ih) * inW;
-                        const std::size_t inRowOffset = oh * outW;
-
-                        for (std::size_t ow = 0; ow < outW; ++ow) {
-                            const auto iw = static_cast<std::ptrdiff_t>(ow * params.strideW + kw * params.dilationW) -
-                                            static_cast<std::ptrdiff_t>(params.padW);
-                            if (iw < 0 || static_cast<std::size_t>(iw) >= inW) {
-                                continue;
-                            }
-                            chanOut[outRowOffset + static_cast<std::size_t>(iw)] += srcRow[inRowOffset + ow];
-                        }
-                    }
-                }
-            }
-        }
-    }
+    tensor::details::forEachIm2ColIndex(
+        batch, channels, inH, inW, outH, outW, params,
+        [srcData, dstData](std::size_t imgIdx, std::size_t colIdx) { dstData[imgIdx] += srcData[colIdx]; });
     return out;
 }
 

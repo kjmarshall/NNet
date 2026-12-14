@@ -319,7 +319,7 @@ Reproduce with the installed benchmark binaries (`nix build`):
 
 ## Testing & Numerical Verification
 
-The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 70 tests via `ctest` and `nix flake check`:
+The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 71 tests via `ctest` and `nix flake check`:
 
 - [test_activations.cpp](./tests/gtest/test_activations.cpp) — central finite-difference VJP checks for all 13 activations (including `SiLU` and `Sin`/SIREN), `PReLU` $\partial L / \partial \alpha$ gradient check, and extreme-value overflow stability.
 - [test_losses.cpp](./tests/gtest/test_losses.cpp) — finite-difference gradient checks and boundary-clamping safety for all 4 loss functions.

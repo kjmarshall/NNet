@@ -384,7 +384,8 @@ template <FloatingScalar NumericType = double> class Tensor {
         }
         std::vector<NumericType> vals;
         if ((step > NumericType{0} && start < stop) || (step < NumericType{0} && start > stop)) {
-            const double countD = std::ceil(static_cast<double>(stop - start) / static_cast<double>(step));
+            const double countD =
+                std::ceil((static_cast<double>(stop) - static_cast<double>(start)) / static_cast<double>(step));
             if (!std::isfinite(countD) || countD > static_cast<double>(std::numeric_limits<std::ptrdiff_t>::max())) {
                 throw std::overflow_error("Tensor::arange size overflow");
             }
@@ -413,9 +414,10 @@ template <FloatingScalar NumericType = double> class Tensor {
             vals[0] = start;
         } else if (steps > 1) {
             const NumericType denom = static_cast<NumericType>(steps - 1);
-            for (std::size_t i = 0; i < steps; ++i) {
+            vals.front() = start;
+            for (std::size_t i = 1; i + 1 < steps; ++i) {
                 const NumericType t = static_cast<NumericType>(i) / denom;
-                vals[i] = start + (end - start) * t;
+                vals[i] = (NumericType{1} - t) * start + t * end;
             }
             vals.back() = end;
         }
@@ -491,6 +493,7 @@ template <FloatingScalar NumericType = double> class Tensor {
     [[nodiscard]] Strides const& strides() const noexcept { return mStrides; }
     [[nodiscard]] std::size_t offset() const noexcept { return mOffset; }
     [[nodiscard]] std::shared_ptr<StorageType> const& storage() const noexcept { return mStorage; }
+    [[nodiscard]] std::shared_ptr<StorageType const> constStorage() const noexcept { return mStorage; }
 
     [[nodiscard]] std::size_t size(std::ptrdiff_t axis) const {
         return mShape[tensor::details::normalizeAxis(axis, mShape.size())];
@@ -680,6 +683,11 @@ template <FloatingScalar NumericType = double> class Tensor {
     /// Flattens axes [startAxis..endAxis] (inclusive) into a single dimension.
     [[nodiscard]] Tensor flatten(std::ptrdiff_t startAxis = 0, std::ptrdiff_t endAxis = -1) const {
         if (mShape.empty()) {
+            const std::size_t s = tensor::details::normalizeAxis(startAxis, 1U);
+            const std::size_t e = tensor::details::normalizeAxis(endAxis, 1U);
+            if (s > e) {
+                throw std::invalid_argument("Tensor::flatten requires startAxis <= endAxis");
+            }
             return reshape(Shape{1U});
         }
         const std::size_t s = tensor::details::normalizeAxis(startAxis, mShape.size());
@@ -692,10 +700,8 @@ template <FloatingScalar NumericType = double> class Tensor {
         for (std::size_t i = 0; i < s; ++i) {
             outShape.push_back(mShape[i]);
         }
-        std::size_t flatDim = 1;
-        for (std::size_t i = s; i <= e; ++i) {
-            flatDim *= mShape[i];
-        }
+        const std::size_t flatDim =
+            tensor::details::checkedProduct(std::span<std::size_t const>(mShape).subspan(s, e - s + 1));
         outShape.push_back(flatDim);
         for (std::size_t i = e + 1; i < mShape.size(); ++i) {
             outShape.push_back(mShape[i]);
@@ -786,8 +792,9 @@ template <FloatingScalar NumericType = double> class Tensor {
         Shape newShape = mShape;
         Strides newStrides = mStrides;
         const std::ptrdiff_t insertedStride =
-            (ax < mShape.size()) ? (static_cast<std::ptrdiff_t>(std::max<std::size_t>(mShape[ax], 1U)) * mStrides[ax])
-                                 : 1;
+            (mNumel > 0 && ax < mShape.size())
+                ? (static_cast<std::ptrdiff_t>(std::max<std::size_t>(mShape[ax], 1U)) * mStrides[ax])
+                : 1;
         newShape.insert(newShape.begin() + static_cast<std::ptrdiff_t>(ax), 1U);
         newStrides.insert(newStrides.begin() + static_cast<std::ptrdiff_t>(ax), insertedStride);
         return Tensor(mStorage, std::move(newShape), std::move(newStrides), mOffset);
@@ -844,7 +851,9 @@ template <FloatingScalar NumericType = double> class Tensor {
                 }
 
                 if (s > e) {
-                    len = 1 + (s - e - 1) / (-sl.step);
+                    const std::size_t absStep = static_cast<std::size_t>(-(sl.step + 1)) + 1U;
+                    const auto span = static_cast<std::size_t>(s - e - 1);
+                    len = static_cast<std::ptrdiff_t>(1U + (span / absStep));
                 }
             }
 
@@ -991,23 +1000,44 @@ template <FloatingScalar NumericType>
 [[nodiscard]] bool allClose(Tensor<NumericType> const& a, Tensor<NumericType> const& b,
                             NumericType rtol = static_cast<NumericType>(1e-5),
                             NumericType atol = static_cast<NumericType>(1e-8)) {
+    if (!std::isfinite(rtol) || !std::isfinite(atol) || rtol < NumericType{0} || atol < NumericType{0}) {
+        throw std::invalid_argument("allClose requires finite non-negative rtol and atol");
+    }
     if (a.shape() != b.shape()) {
         return false;
     }
     if (a.empty()) {
         return true;
     }
-    const auto ca = a.contiguous();
-    const auto cb = b.contiguous();
-    NumericType const* pa = ca.data();
-    NumericType const* pb = cb.data();
-    for (std::size_t i = 0; i < ca.numel(); ++i) {
-        if (!std::isfinite(pa[i]) || !std::isfinite(pb[i])) {
+    auto closeScalar = [rtol, atol](NumericType va, NumericType vb) {
+        if (!std::isfinite(va) || !std::isfinite(vb)) {
             return false;
         }
-        if (std::abs(pa[i] - pb[i]) > atol + rtol * std::abs(pb[i])) {
+        return std::abs(va - vb) <= atol + rtol * std::abs(vb);
+    };
+    if (a.isContiguous() && b.isContiguous()) {
+        NumericType const* pa = a.data();
+        NumericType const* pb = b.data();
+        for (std::size_t i = 0; i < a.numel(); ++i) {
+            if (!closeScalar(pa[i], pb[i])) {
+                return false;
+            }
+        }
+        return true;
+    }
+    if (a.rank() == 0) {
+        return closeScalar(a.item(), b.item());
+    }
+    std::vector<std::size_t> coord(a.rank(), 0);
+    auto offA = static_cast<std::ptrdiff_t>(a.offset());
+    auto offB = static_cast<std::ptrdiff_t>(b.offset());
+    NumericType const* ptrA = a.constStorage()->data();
+    NumericType const* ptrB = b.constStorage()->data();
+    for (std::size_t i = 0; i < a.numel(); ++i) {
+        if (!closeScalar(ptrA[offA], ptrB[offB])) {
             return false;
         }
+        (void)tensor::details::advanceCoord2(coord, a.shape(), a.strides(), offA, b.strides(), offB);
     }
     return true;
 }

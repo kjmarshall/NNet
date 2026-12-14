@@ -41,6 +41,7 @@ struct IndexTensor {
         if (indices.size() != shape.size()) {
             throw std::out_of_range("IndexTensor index rank mismatch");
         }
+        (void)tensor::details::checkedProduct(shape);
         std::size_t pos = 0;
         std::size_t stride = 1;
         for (std::size_t k = shape.size(); k > 0; --k) {
@@ -50,6 +51,9 @@ struct IndexTensor {
             }
             pos += indices[i] * stride;
             stride *= shape[i];
+        }
+        if (pos >= values.size()) {
+            throw std::out_of_range("IndexTensor storage size does not match shape");
         }
         return values[pos];
     }
@@ -79,7 +83,7 @@ template <FloatingScalar T, typename Fn> [[nodiscard]] Tensor<T> applyUnary(Tens
     }
     std::vector<std::size_t> coord(x.rank(), 0);
     auto srcOff = static_cast<std::ptrdiff_t>(x.offset());
-    T const* base = x.storage()->data();
+    T const* base = x.constStorage()->data();
     for (std::size_t i = 0; i < n; ++i) {
         out[i] = fn(base[srcOff]);
         (void)advanceCoord(coord, x.shape(), x.strides(), srcOff);
@@ -112,8 +116,8 @@ template <FloatingScalar T, typename Fn>
     std::vector<std::size_t> coord(outShape.size(), 0);
     auto offA = static_cast<std::ptrdiff_t>(aView.offset());
     auto offB = static_cast<std::ptrdiff_t>(bView.offset());
-    T const* ptrA = aView.storage()->data();
-    T const* ptrB = bView.storage()->data();
+    T const* ptrA = aView.constStorage()->data();
+    T const* ptrB = bView.constStorage()->data();
     for (std::size_t i = 0; i < n; ++i) {
         out[i] = fn(ptrA[offA], ptrB[offB]);
         (void)advanceCoord2(coord, outShape, aView.strides(), offA, bView.strides(), offB);
@@ -163,7 +167,7 @@ template <FloatingScalar T, typename ResultType, typename SliceFn>
         return out;
     }
 
-    T const* base = x.storage()->data();
+    T const* base = x.constStorage()->data();
     if (outerShape.empty()) {
         out[0] = reduceSlice(base, static_cast<std::ptrdiff_t>(x.offset()), axisLen, axisStride);
         return out;
@@ -237,6 +241,104 @@ void gemm2D(T const* aBase, std::ptrdiff_t aOffset, std::ptrdiff_t aRowStride, s
     }
 }
 
+template <FloatingScalar T> [[nodiscard]] inline T sigmoidScalar(T v) noexcept {
+    if (v >= T{0}) {
+        return T{1} / (T{1} + std::exp(-v));
+    }
+    const T ev = std::exp(v);
+    return ev / (T{1} + ev);
+}
+
+template <FloatingScalar T> [[nodiscard]] inline T nanPropagatingMax(T a, T b) noexcept {
+    return (std::isnan(a) || std::isnan(b)) ? std::numeric_limits<T>::quiet_NaN() : std::max(a, b);
+}
+
+template <FloatingScalar T> [[nodiscard]] inline T nanPropagatingMin(T a, T b) noexcept {
+    return (std::isnan(a) || std::isnan(b)) ? std::numeric_limits<T>::quiet_NaN() : std::min(a, b);
+}
+
+template <FloatingScalar T, typename EigenOp, typename ScalarOp>
+[[nodiscard]] Tensor<T> applyContiguousOrBroadcastBinary(Tensor<T> const& a, Tensor<T> const& b, EigenOp&& eigenOp,
+                                                         ScalarOp&& scalarOp) {
+    if (a.shape() == b.shape() && a.isContiguous() && b.isContiguous() && !a.empty()) {
+        Tensor<T> out(a.shape());
+        const auto n = static_cast<Eigen::Index>(a.numel());
+        Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1>>(out.data(), n) =
+            eigenOp(Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1> const>(a.data(), n),
+                    Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1> const>(b.data(), n));
+        return out;
+    }
+    return applyBinary(a, b, std::forward<ScalarOp>(scalarOp));
+}
+
+template <FloatingScalar T> struct SliceMoments {
+    T scaledVar{0};
+    int scaleExp{0};
+    bool isExactZero{false};
+    bool isNonFinite{false};
+};
+
+/// Exponent-scaled two-pass variance helper preventing intermediate squaring overflow.
+template <FloatingScalar T>
+[[nodiscard]] SliceMoments<T> computeSliceMoments(T const* base, std::ptrdiff_t off, std::size_t n,
+                                                  std::ptrdiff_t stride, bool unbiased) {
+    T minVal = base[off];
+    T maxVal = minVal;
+    if (!std::isfinite(minVal)) {
+        return SliceMoments<T>{.isNonFinite = true};
+    }
+    for (std::size_t i = 1; i < n; ++i) {
+        const T v = base[off + static_cast<std::ptrdiff_t>(i) * stride];
+        if (!std::isfinite(v)) {
+            return SliceMoments<T>{.isNonFinite = true};
+        }
+        minVal = std::min(minVal, v);
+        maxVal = std::max(maxVal, v);
+    }
+    if (minVal == maxVal) {
+        return SliceMoments<T>{.isExactZero = true};
+    }
+
+    const T maxAbs = std::max(std::abs(minVal), std::abs(maxVal));
+    int exp = 0;
+    (void)std::frexp(maxAbs, &exp);
+    const int scaleExp = exp - 1;
+
+    T scaledSum{0};
+    for (std::size_t i = 0; i < n; ++i) {
+        scaledSum += std::ldexp(base[off + static_cast<std::ptrdiff_t>(i) * stride], -scaleExp);
+    }
+    const T scaledMean = scaledSum / static_cast<T>(n);
+
+    T scaledSqSum{0};
+    for (std::size_t i = 0; i < n; ++i) {
+        const T d = std::ldexp(base[off + static_cast<std::ptrdiff_t>(i) * stride], -scaleExp) - scaledMean;
+        scaledSqSum += d * d;
+    }
+    const T denom = static_cast<T>(unbiased ? (n - 1) : n);
+    return SliceMoments<T>{.scaledVar = scaledSqSum / denom, .scaleExp = scaleExp};
+}
+
+template <FloatingScalar T> [[nodiscard]] inline T momentsToVar(SliceMoments<T> const& m) noexcept {
+    if (m.isNonFinite) {
+        return std::numeric_limits<T>::quiet_NaN();
+    }
+    if (m.isExactZero) {
+        return T{0};
+    }
+    return std::ldexp(m.scaledVar, 2 * m.scaleExp);
+}
+
+template <FloatingScalar T> [[nodiscard]] inline T momentsToStdDev(SliceMoments<T> const& m) noexcept {
+    if (m.isNonFinite) {
+        return std::numeric_limits<T>::quiet_NaN();
+    }
+    if (m.isExactZero) {
+        return T{0};
+    }
+    return std::ldexp(std::sqrt(m.scaledVar), m.scaleExp);
+}
+
 } // namespace tensor::details
 
 // ============================================================================
@@ -282,13 +384,7 @@ template <FloatingScalar T> [[nodiscard]] Tensor<T> tanh(Tensor<T> const& x) {
 }
 
 template <FloatingScalar T> [[nodiscard]] Tensor<T> sigmoid(Tensor<T> const& x) {
-    return tensor::details::applyUnary(x, [](T v) {
-        if (v >= T{0}) {
-            return T{1} / (T{1} + std::exp(-v));
-        }
-        const T ev = std::exp(v);
-        return ev / (T{1} + ev);
-    });
+    return tensor::details::applyUnary(x, [](T v) { return tensor::details::sigmoidScalar(v); });
 }
 
 template <FloatingScalar T> [[nodiscard]] Tensor<T> relu(Tensor<T> const& x) {
@@ -296,10 +392,7 @@ template <FloatingScalar T> [[nodiscard]] Tensor<T> relu(Tensor<T> const& x) {
 }
 
 template <FloatingScalar T> [[nodiscard]] Tensor<T> silu(Tensor<T> const& x) {
-    return tensor::details::applyUnary(x, [](T v) {
-        const T sig = (v >= T{0}) ? (T{1} / (T{1} + std::exp(-v))) : (std::exp(v) / (T{1} + std::exp(v)));
-        return v * sig;
-    });
+    return tensor::details::applyUnary(x, [](T v) { return v * tensor::details::sigmoidScalar(v); });
 }
 
 template <FloatingScalar T> [[nodiscard]] Tensor<T> gelu(Tensor<T> const& x) {
@@ -320,51 +413,23 @@ template <FloatingScalar T> [[nodiscard]] Tensor<T> clamp(Tensor<T> const& x, T 
 // ============================================================================
 
 template <FloatingScalar T> [[nodiscard]] Tensor<T> add(Tensor<T> const& a, Tensor<T> const& b) {
-    if (a.shape() == b.shape() && a.isContiguous() && b.isContiguous() && !a.empty()) {
-        Tensor<T> out(a.shape());
-        const auto n = static_cast<Eigen::Index>(a.numel());
-        Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1>>(out.data(), n) =
-            Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1> const>(a.data(), n) +
-            Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1> const>(b.data(), n);
-        return out;
-    }
-    return tensor::details::applyBinary(a, b, [](T x, T y) { return x + y; });
+    return tensor::details::applyContiguousOrBroadcastBinary(
+        a, b, [](auto const& x, auto const& y) { return x + y; }, [](T x, T y) { return x + y; });
 }
 
 template <FloatingScalar T> [[nodiscard]] Tensor<T> sub(Tensor<T> const& a, Tensor<T> const& b) {
-    if (a.shape() == b.shape() && a.isContiguous() && b.isContiguous() && !a.empty()) {
-        Tensor<T> out(a.shape());
-        const auto n = static_cast<Eigen::Index>(a.numel());
-        Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1>>(out.data(), n) =
-            Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1> const>(a.data(), n) -
-            Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1> const>(b.data(), n);
-        return out;
-    }
-    return tensor::details::applyBinary(a, b, [](T x, T y) { return x - y; });
+    return tensor::details::applyContiguousOrBroadcastBinary(
+        a, b, [](auto const& x, auto const& y) { return x - y; }, [](T x, T y) { return x - y; });
 }
 
 template <FloatingScalar T> [[nodiscard]] Tensor<T> mul(Tensor<T> const& a, Tensor<T> const& b) {
-    if (a.shape() == b.shape() && a.isContiguous() && b.isContiguous() && !a.empty()) {
-        Tensor<T> out(a.shape());
-        const auto n = static_cast<Eigen::Index>(a.numel());
-        Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1>>(out.data(), n) =
-            Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1> const>(a.data(), n) *
-            Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1> const>(b.data(), n);
-        return out;
-    }
-    return tensor::details::applyBinary(a, b, [](T x, T y) { return x * y; });
+    return tensor::details::applyContiguousOrBroadcastBinary(
+        a, b, [](auto const& x, auto const& y) { return x * y; }, [](T x, T y) { return x * y; });
 }
 
 template <FloatingScalar T> [[nodiscard]] Tensor<T> div(Tensor<T> const& a, Tensor<T> const& b) {
-    if (a.shape() == b.shape() && a.isContiguous() && b.isContiguous() && !a.empty()) {
-        Tensor<T> out(a.shape());
-        const auto n = static_cast<Eigen::Index>(a.numel());
-        Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1>>(out.data(), n) =
-            Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1> const>(a.data(), n) /
-            Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1> const>(b.data(), n);
-        return out;
-    }
-    return tensor::details::applyBinary(a, b, [](T x, T y) { return x / y; });
+    return tensor::details::applyContiguousOrBroadcastBinary(
+        a, b, [](auto const& x, auto const& y) { return x / y; }, [](T x, T y) { return x / y; });
 }
 
 template <FloatingScalar T> [[nodiscard]] Tensor<T> maximum(Tensor<T> const& a, Tensor<T> const& b) {
@@ -501,7 +566,8 @@ template <FloatingScalar T>
     if (axes.empty()) {
         return x.clone();
     }
-    std::size_t denom = 1;
+    Shape reducedDims;
+    reducedDims.reserve(axes.size());
     std::vector<bool> seen(x.rank(), false);
     for (std::ptrdiff_t a : axes) {
         const std::size_t na = tensor::details::normalizeAxis(a, x.rank());
@@ -512,8 +578,9 @@ template <FloatingScalar T>
         if (x.shape()[na] == 0) {
             throw std::invalid_argument("mean cannot reduce over a zero-length axis");
         }
-        denom *= x.shape()[na];
+        reducedDims.push_back(x.shape()[na]);
     }
+    const std::size_t denom = tensor::details::checkedProduct(reducedDims);
     return sum(x, axes, keepdim) / static_cast<T>(denom);
 }
 
@@ -528,9 +595,12 @@ template <FloatingScalar T> [[nodiscard]] Tensor<T> max(Tensor<T> const& x) {
         throw std::invalid_argument("max requires a non-empty tensor");
     }
     const auto cx = x.contiguous();
-    const T m = Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1> const>(cx.data(), static_cast<Eigen::Index>(cx.numel()))
-                    .maxCoeff();
-    return Tensor<T>::scalar(m);
+    T const* ptr = cx.data();
+    T best = ptr[0];
+    for (std::size_t i = 1; i < cx.numel(); ++i) {
+        best = tensor::details::nanPropagatingMax(best, ptr[i]);
+    }
+    return Tensor<T>::scalar(best);
 }
 
 template <FloatingScalar T> [[nodiscard]] Tensor<T> max(Tensor<T> const& x, std::ptrdiff_t axis, bool keepdim = false) {
@@ -543,7 +613,7 @@ template <FloatingScalar T> [[nodiscard]] Tensor<T> max(Tensor<T> const& x, std:
         x, ax, [](T const* base, std::ptrdiff_t off, std::size_t len, std::ptrdiff_t stride) {
             T best = base[off];
             for (std::size_t i = 1; i < len; ++i) {
-                best = std::max(best, base[off + static_cast<std::ptrdiff_t>(i) * stride]);
+                best = tensor::details::nanPropagatingMax(best, base[off + static_cast<std::ptrdiff_t>(i) * stride]);
             }
             return best;
         });
@@ -555,9 +625,12 @@ template <FloatingScalar T> [[nodiscard]] Tensor<T> min(Tensor<T> const& x) {
         throw std::invalid_argument("min requires a non-empty tensor");
     }
     const auto cx = x.contiguous();
-    const T m = Eigen::Map<Eigen::Array<T, Eigen::Dynamic, 1> const>(cx.data(), static_cast<Eigen::Index>(cx.numel()))
-                    .minCoeff();
-    return Tensor<T>::scalar(m);
+    T const* ptr = cx.data();
+    T best = ptr[0];
+    for (std::size_t i = 1; i < cx.numel(); ++i) {
+        best = tensor::details::nanPropagatingMin(best, ptr[i]);
+    }
+    return Tensor<T>::scalar(best);
 }
 
 template <FloatingScalar T> [[nodiscard]] Tensor<T> min(Tensor<T> const& x, std::ptrdiff_t axis, bool keepdim = false) {
@@ -570,62 +643,64 @@ template <FloatingScalar T> [[nodiscard]] Tensor<T> min(Tensor<T> const& x, std:
         x, ax, [](T const* base, std::ptrdiff_t off, std::size_t len, std::ptrdiff_t stride) {
             T best = base[off];
             for (std::size_t i = 1; i < len; ++i) {
-                best = std::min(best, base[off + static_cast<std::ptrdiff_t>(i) * stride]);
+                best = tensor::details::nanPropagatingMin(best, base[off + static_cast<std::ptrdiff_t>(i) * stride]);
             }
             return best;
         });
     return Tensor<T>::fromVector(std::move(vals), outShape);
 }
 
-template <FloatingScalar T> [[nodiscard]] Tensor<T> var(Tensor<T> const& x, bool unbiased = false) {
+template <FloatingScalar T, std::same_as<bool> BoolType = bool>
+[[nodiscard]] Tensor<T> var(Tensor<T> const& x, BoolType unbiased = false) {
     if (x.empty() || (unbiased && x.numel() < 2)) {
         throw std::invalid_argument("var requires sufficient elements for requested degrees of freedom");
     }
-    const T m = mean(x).item();
     const auto cx = x.contiguous();
-    T const* ptr = cx.data();
-    T sqSum{0};
-    for (std::size_t i = 0; i < cx.numel(); ++i) {
-        const T d = ptr[i] - m;
-        sqSum += d * d;
-    }
-    const std::size_t denom = unbiased ? (cx.numel() - 1) : cx.numel();
-    return Tensor<T>::scalar(sqSum / static_cast<T>(denom));
+    const auto m = tensor::details::computeSliceMoments(cx.data(), 0, cx.numel(), 1, unbiased);
+    return Tensor<T>::scalar(tensor::details::momentsToVar(m));
 }
 
-template <FloatingScalar T>
-[[nodiscard]] Tensor<T> var(Tensor<T> const& x, std::ptrdiff_t axis, bool unbiased = false, bool keepdim = false) {
-    const std::size_t ax = tensor::details::normalizeAxis(axis, x.rank());
+template <FloatingScalar T, std::integral AxisInt>
+    requires(!std::same_as<AxisInt, bool>)
+[[nodiscard]] Tensor<T> var(Tensor<T> const& x, AxisInt axis, bool unbiased = false, bool keepdim = false) {
+    const std::size_t ax = tensor::details::normalizeAxis(static_cast<std::ptrdiff_t>(axis), x.rank());
     const std::size_t len = x.shape()[ax];
     if (len == 0 || (unbiased && len < 2)) {
         throw std::invalid_argument("var requires sufficient axis length for requested degrees of freedom");
     }
     const Shape outShape = tensor::details::reducedShape(x.shape(), ax, keepdim);
-    const T denom = static_cast<T>(unbiased ? (len - 1) : len);
     auto vals = tensor::details::reduceAlongAxisValues<T, T>(
-        x, ax, [denom](T const* base, std::ptrdiff_t off, std::size_t n, std::ptrdiff_t stride) {
-            T sumVal{0};
-            for (std::size_t i = 0; i < n; ++i) {
-                sumVal += base[off + static_cast<std::ptrdiff_t>(i) * stride];
-            }
-            const T mu = sumVal / static_cast<T>(n);
-            T sqSum{0};
-            for (std::size_t i = 0; i < n; ++i) {
-                const T d = base[off + static_cast<std::ptrdiff_t>(i) * stride] - mu;
-                sqSum += d * d;
-            }
-            return sqSum / denom;
+        x, ax, [unbiased](T const* base, std::ptrdiff_t off, std::size_t n, std::ptrdiff_t stride) {
+            return tensor::details::momentsToVar(tensor::details::computeSliceMoments(base, off, n, stride, unbiased));
         });
     return Tensor<T>::fromVector(std::move(vals), outShape);
 }
 
-template <FloatingScalar T> [[nodiscard]] Tensor<T> stdDev(Tensor<T> const& x, bool unbiased = false) {
-    return sqrt(var(x, unbiased));
+template <FloatingScalar T, std::same_as<bool> BoolType = bool>
+[[nodiscard]] Tensor<T> stdDev(Tensor<T> const& x, BoolType unbiased = false) {
+    if (x.empty() || (unbiased && x.numel() < 2)) {
+        throw std::invalid_argument("stdDev requires sufficient elements for requested degrees of freedom");
+    }
+    const auto cx = x.contiguous();
+    const auto m = tensor::details::computeSliceMoments(cx.data(), 0, cx.numel(), 1, unbiased);
+    return Tensor<T>::scalar(tensor::details::momentsToStdDev(m));
 }
 
-template <FloatingScalar T>
-[[nodiscard]] Tensor<T> stdDev(Tensor<T> const& x, std::ptrdiff_t axis, bool unbiased = false, bool keepdim = false) {
-    return sqrt(var(x, axis, unbiased, keepdim));
+template <FloatingScalar T, std::integral AxisInt>
+    requires(!std::same_as<AxisInt, bool>)
+[[nodiscard]] Tensor<T> stdDev(Tensor<T> const& x, AxisInt axis, bool unbiased = false, bool keepdim = false) {
+    const std::size_t ax = tensor::details::normalizeAxis(static_cast<std::ptrdiff_t>(axis), x.rank());
+    const std::size_t len = x.shape()[ax];
+    if (len == 0 || (unbiased && len < 2)) {
+        throw std::invalid_argument("stdDev requires sufficient axis length for requested degrees of freedom");
+    }
+    const Shape outShape = tensor::details::reducedShape(x.shape(), ax, keepdim);
+    auto vals = tensor::details::reduceAlongAxisValues<T, T>(
+        x, ax, [unbiased](T const* base, std::ptrdiff_t off, std::size_t n, std::ptrdiff_t stride) {
+            return tensor::details::momentsToStdDev(
+                tensor::details::computeSliceMoments(base, off, n, stride, unbiased));
+        });
+    return Tensor<T>::fromVector(std::move(vals), outShape);
 }
 
 template <FloatingScalar T>
@@ -682,7 +757,7 @@ template <FloatingScalar T> [[nodiscard]] Tensor<T> logSoftmax(Tensor<T> const& 
 
     const std::ptrdiff_t srcAxisStride = x.strides()[ax];
     const std::ptrdiff_t dstAxisStride = out.strides()[ax];
-    T const* srcBase = x.storage()->data();
+    T const* srcBase = x.constStorage()->data();
     T* dstBase = out.data();
 
     auto processSlice = [&](std::ptrdiff_t srcOff, std::ptrdiff_t dstOff) {
@@ -755,9 +830,9 @@ template <FloatingScalar T> [[nodiscard]] Tensor<T> matmul(Tensor<T> const& a, T
         }
         const std::size_t n = b.shape()[1];
         Tensor<T> out(Shape{m, n}, T{0});
-        if (!out.empty()) {
-            tensor::details::gemm2D(a.storage()->data(), static_cast<std::ptrdiff_t>(a.offset()), a.strides()[0],
-                                    a.strides()[1], b.storage()->data(), static_cast<std::ptrdiff_t>(b.offset()),
+        if (!out.empty() && k > 0) {
+            tensor::details::gemm2D(a.constStorage()->data(), static_cast<std::ptrdiff_t>(a.offset()), a.strides()[0],
+                                    a.strides()[1], b.constStorage()->data(), static_cast<std::ptrdiff_t>(b.offset()),
                                     b.strides()[0], b.strides()[1], out.data(), m, k, n);
         }
         return out;
@@ -799,7 +874,7 @@ template <FloatingScalar T> [[nodiscard]] Tensor<T> matmul(Tensor<T> const& a, T
     Tensor<T> out(outShape, T{0});
 
     const std::size_t batchCount = tensor::details::checkedProduct(batchShape);
-    if (!out.empty() && batchCount > 0) {
+    if (!out.empty() && batchCount > 0 && k > 0) {
         const std::size_t outRank = outShape.size();
         const std::ptrdiff_t aRs = aView.strides()[outRank - 2];
         const std::ptrdiff_t aCs = aView.strides()[outRank - 1];
@@ -808,8 +883,8 @@ template <FloatingScalar T> [[nodiscard]] Tensor<T> matmul(Tensor<T> const& a, T
         const std::size_t matStrideOut = m * n;
 
         if (batchShape.empty()) {
-            tensor::details::gemm2D(aView.storage()->data(), static_cast<std::ptrdiff_t>(aView.offset()), aRs, aCs,
-                                    bView.storage()->data(), static_cast<std::ptrdiff_t>(bView.offset()), bRs, bCs,
+            tensor::details::gemm2D(aView.constStorage()->data(), static_cast<std::ptrdiff_t>(aView.offset()), aRs, aCs,
+                                    bView.constStorage()->data(), static_cast<std::ptrdiff_t>(bView.offset()), bRs, bCs,
                                     out.data(), m, k, n);
         } else {
             Strides aBatchStrides(aView.strides().begin(), aView.strides().end() - 2);
@@ -817,8 +892,8 @@ template <FloatingScalar T> [[nodiscard]] Tensor<T> matmul(Tensor<T> const& a, T
             std::vector<std::size_t> coord(batchShape.size(), 0);
             auto offA = static_cast<std::ptrdiff_t>(aView.offset());
             auto offB = static_cast<std::ptrdiff_t>(bView.offset());
-            T const* baseA = aView.storage()->data();
-            T const* baseB = bView.storage()->data();
+            T const* baseA = aView.constStorage()->data();
+            T const* baseB = bView.constStorage()->data();
             T* outBase = out.data();
 
             for (std::size_t batchIdx = 0; batchIdx < batchCount; ++batchIdx) {

@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstddef>
 #include <gtest/gtest.h>
+#include <limits>
 #include <numeric>
 #include <random>
 #include <stdexcept>
@@ -292,12 +293,47 @@ TEST(Einsum, CoreIdentitiesAttentionEllipsisAndHigherOrderPhysics) {
         EXPECT_NEAR(pt.at(c), ref, 1e-12);
     }
 
-    // 8. Error validation.
-    EXPECT_THROW((void)nnet::einsum("ij,jk->ik", a, a), std::invalid_argument); // dim mismatch 5 vs 3
-    EXPECT_THROW((void)nnet::einsum("ij->ii", a), std::invalid_argument);       // duplicate output label
-    EXPECT_THROW((void)nnet::einsum("ij->k", a), std::invalid_argument);        // unknown output label
-    EXPECT_THROW((void)nnet::einsum("i..j->ij", a), std::invalid_argument);     // malformed ellipsis
-    EXPECT_THROW((void)nnet::einsum("ijk->i", a), std::invalid_argument);       // rank mismatch
+    // 8. Error validation (including whitespace-split multi-char tokens).
+    EXPECT_THROW((void)nnet::einsum("ij,jk->ik", a, a), std::invalid_argument);         // dim mismatch 5 vs 3
+    EXPECT_THROW((void)nnet::einsum("ij->ii", a), std::invalid_argument);               // duplicate output label
+    EXPECT_THROW((void)nnet::einsum("ij->k", a), std::invalid_argument);                // unknown output label
+    EXPECT_THROW((void)nnet::einsum("i..j->ij", a), std::invalid_argument);             // malformed ellipsis
+    EXPECT_THROW((void)nnet::einsum("ijk->i", a), std::invalid_argument);               // rank mismatch
+    EXPECT_THROW((void)nnet::einsum("ij - > ji", a), std::invalid_argument);            // whitespace inside '->'
+    EXPECT_THROW((void)nnet::einsum(". . . ij -> . . . ji", a), std::invalid_argument); // whitespace inside '...'
+}
+
+TEST(TensorOps, ExtremeScaleVarianceStdDevNanPropagationAndIndexBounds) {
+    // DoubleTraits: [-1e200, 1e200] has stdDev == 1e200 (fits in double), while naive sqSum overflows.
+    const auto extremeDouble = nnet::Tensor<double>::fromVector({-1e200, 1e200, 1e200, 1e200}, {2, 2});
+    const auto sdAxis = nnet::stdDev(extremeDouble, /*axis=*/1, /*unbiased=*/false);
+    ASSERT_EQ(sdAxis.shape(), (nnet::Shape{2}));
+    EXPECT_NEAR(sdAxis.at(0) / 1e200, 1.0, 1e-12);
+    EXPECT_DOUBLE_EQ(sdAxis.at(1), 0.0); // constant row stays exact 0
+
+    // FloatTraits: [1e25f..7e25f] has analytical mean=4e25f, stdDev=2e25f (naive float square overflows to Inf).
+    const auto extremeFloat = nnet::Tensor<float>::fromList({1e25F, 2e25F, 3e25F, 4e25F, 5e25F, 6e25F, 7e25F});
+    EXPECT_NEAR(nnet::stdDev(extremeFloat, /*unbiased=*/false).item() / 1e25F, 2.0F, 1e-5F);
+
+    // Finite variance that fits in float: [1e15f, 3e15f] -> pop var = 1e30f, stdDev = 1e15f.
+    const auto midFloat = nnet::Tensor<float>::fromList({1e15F, 3e15F});
+    EXPECT_NEAR(nnet::var(midFloat, /*unbiased=*/false).item() / 1e30F, 1.0F, 1e-5F);
+
+    // NaN propagation in full and axis max/min/var/stdDev.
+    const auto withNan =
+        nnet::Tensor<double>::fromVector({1.0, std::numeric_limits<double>::quiet_NaN(), 3.0, 4.0}, {2, 2});
+    EXPECT_TRUE(std::isnan(nnet::max(withNan).item()));
+    EXPECT_TRUE(std::isnan(nnet::min(withNan).item()));
+    EXPECT_TRUE(std::isnan(nnet::max(withNan, 1).at(0)));
+    EXPECT_DOUBLE_EQ(nnet::max(withNan, 1).at(1), 4.0);
+    EXPECT_TRUE(std::isnan(nnet::min(withNan, 1).at(0)));
+    EXPECT_DOUBLE_EQ(nnet::min(withNan, 1).at(1), 3.0);
+    EXPECT_TRUE(std::isnan(nnet::var(withNan, 1).at(0)));
+    EXPECT_TRUE(std::isnan(nnet::stdDev(withNan, 1).at(0)));
+
+    // IndexTensor::at guards against mismatched manually constructed shape/values.
+    const nnet::IndexTensor badIdx{.shape = {2, 3}, .values = {0, 1}};
+    EXPECT_THROW((void)badIdx.at(1, 2), std::out_of_range);
 }
 
 TEST(SpatialOps, Im2ColCol2ImWorkedExampleConv2DAndExactAdjointIdentity) {
