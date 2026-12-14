@@ -88,4 +88,4 @@ The v2.0 design assumes:
 ## Practical Trade-offs
 
 - **Stay on Phase 4 (`MatrixXType` + `BaseLayer`)** if the immediate goal is a compact, fast, zero-overhead C++20 MLP/CNN/surrogate library.
-- **Move to Phase 5 (`Tensor<T>` + reverse-mode AD DAG)** when you need arbitrary graph topologies (ResNets/U-Nets/Attention/GANs), higher-rank spatial/volumetric data, or differentiable physics / adjoint-BEM experimentation. A clean Eigen-backed CPU `Tensor<T>` + dynamic tape can stay remarkably small (~1,000–1,500 lines of modern C++20) while remaining completely dependency-light and transparent.
+- **Move to Phase 5 (`Tensor<T>` + reverse-mode AD DAG)** when you need arbitrary graph topologies (ResNets/U-Nets/Attention/GANs), higher-rank spatial/volumetric data, or differentiable physics / adjoint-BEM experimentation. A clean Eigen-backed CPU `Tensor<T>` engine (with GEMM-backed `einsum` and `im2col`/`col2im`) plus dynamic tape stays compact at a few thousand lines (~3,000–4,000 lines of modern C++20) while remaining completely dependency-light and transparent.
