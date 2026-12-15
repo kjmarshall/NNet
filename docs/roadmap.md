@@ -1,6 +1,6 @@
 # NNet Roadmap & Architectural Evolution
 
-This document records planned feature additions (Phase 4) and longer-term architectural directions (Phase 5: arbitrary-rank tensors and reverse-mode automatic differentiation), including applications to Boundary Element Methods (BEM), CAD, and computer graphics.
+This document records planned feature additions (Phase 4) and longer-term architectural directions (Phase 5: arbitrary-rank tensors and reverse-mode automatic differentiation), including applications to scientific computing, computational geometry, and computer graphics.
 
 ---
 
