@@ -1,5 +1,6 @@
 add_executable(nnet-tests
     test_activations.cpp
+    test_autograd.cpp
     test_data_handlers.cpp
     test_evaluation_and_early_stopping.cpp
     test_layers_and_init.cpp

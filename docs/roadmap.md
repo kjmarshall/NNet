@@ -1,6 +1,6 @@
 # NNet Roadmap & Architectural Evolution
 
-This document records planned feature additions (Phase 4) and longer-term architectural directions (Phase 5: arbitrary-rank tensors and reverse-mode automatic differentiation), including applications to Boundary Element Methods (BEM), CAD, and computer graphics.
+This document records planned feature additions (Phase 4) and longer-term architectural directions (Phase 5: arbitrary-rank tensors and reverse-mode automatic differentiation), including applications to scientific computing, computational geometry, and computer graphics.
 
 ---
 
@@ -55,27 +55,27 @@ The v2.0 design assumes:
 1. **N-D `Tensor<T>` Core *(implemented — Phase 5A)*:**
    - Contiguous shared buffer (`std::shared_ptr<TensorStorage<T>>`) + `shape`, signed `strides`, and `offset` supporting zero-copy `view`/`reshape`/`permute`/`slice`/`select` and NumPy-style `broadcastTo` ([source/nnet/tensor/tensor.hpp](../source/nnet/tensor/tensor.hpp)).
    - Core primitives backed by Eigen/BLAS: broadcasted elementwise ops, arbitrary-axis & multi-axis reductions, batched `matmul` (zero-copy row- and column-major Eigen GEMM), general tensor contraction (`einsum` lowered to Eigen GEMM), `im2col`/`col2im`, axis-generalized `softmax`/`logSoftmax`, and native N-D Safetensors serialization (`packTensor`/`unpackTensor`).
-2. **Reverse-Mode Autodiff Engine (Dynamic Tape / DAG) *(planned — Phase 5B)*:**
-   - Each differentiable `Tensor` operation records a lightweight `GradFn` node referencing its input tensors, saved forward context, and a local vector–Jacobian product (VJP) function.
-   - Calling `loss.backward()` performs a reverse topological sort over the recorded DAG and accumulates gradients into leaf parameter tensors.
-   - Supports **custom fused VJP / adjoint nodes** (e.g., fused `LogSoftMax + NLL`, or an implicit linear-system adjoint $\partial L / \partial A$ for $A x = b$ without differentiating through GMRES iterations).
-   - Optional higher-order differentiation (recording backward ops onto the tape) enables computing spatial derivatives $\nabla_x u$ and Laplacians $\nabla^2 u$ for PINNs and differential geometry.
-3. **Composable `Module` Layer:**
+2. **Reverse-Mode Autodiff Engine (Dynamic Tape / DAG) *(implemented — Phase 5B-1)*:**
+   - Differentiable `autograd::Variable<T>` handle wrapping `Tensor<T>` ([source/nnet/autograd/variable.hpp](../source/nnet/autograd/variable.hpp), [autograd-ops.hpp](../source/nnet/autograd/autograd-ops.hpp)), with iterative reverse topological sort (`backward()` and non-mutating functional `autograd::grad(...)`) and thread-local RAII `NoGradGuard`.
+   - Full differentiable coverage across broadcasted arithmetic, unary activations, reductions, views/slices/concat/stack, axis `softmax`/`logSoftmax`, batched `matmul`, differentiable `einsum`, and dual `im2col`/`col2im`.
+   - Custom VJP / implicit adjoint API (`applyCustomOp` in [custom-op.hpp](../source/nnet/autograd/custom-op.hpp)), including fused `logSoftmaxCrossEntropy` and implicit dense linear-system adjoint `linearSolve(A, b)`.
+   - Higher-order differentiation (`createGraph = true`) verified via exact 2nd/3rd derivatives, 2-D PDE Laplacians $\nabla^2 u$, and automated `gradCheck` / `gradGradCheck` ([grad-check.hpp](../source/nnet/autograd/grad-check.hpp)).
+3. **Composable `Module` Layer *(planned — Phase 5B-2)*:**
    - `Linear`, `LayerNorm`, `Conv2D`, `MultiHeadAttention`, `ResidualBlock`, and custom domain operators become concise compositions of differentiable `Tensor` ops, while retaining `namedParameters()`, `buffers()`, and Safetensors checkpointing.
 
 ---
 
 ## Cross-Domain Applications of Arbitrary-Rank Tensors & Autodiff
 
-### Boundary Element Methods (BEM) & Fast Multipole Methods (FMM)
-- **Higher-order physical kernels:** While the Stokeslet $G_{ij}$ is rank 2, the Stresslet $T_{ijk}$ is rank 3, elasticity stiffness $C_{ijkl}$ and Stokesian Dynamics stresslet–strain-rate resistance tensors $R^{SE}_{ijkl}$ are rank 4, and batched element-pair quadrature kernels are naturally rank 4–6 contractions.
-- **Tensor compression for 3D FMM:** In 3D kernel-independent/Chebyshev FMM, M2L operators map 3D source grids to 3D check grids (rank-6 tensors $K_{i_1 i_2 i_3, j_1 j_2 j_3}$). Tucker / HOSVD / Tensor-Train decompositions can compress high-order M2L operators (directly relevant to reducing order-8 M2L apply cost in `fast-bem`).
-- **Differentiable BEM & inverse design:** Reverse-mode AD with an adjoint linear-solve node enables shape optimization and optimal control (e.g., differentiating swimming efficiency or drag with respect to surface mesh vertices $[N, 3]$, permeability parameters $(R_t, R_b, R_n)$, or squirmer slip modes $(B_1, B_2, \dots)$).
-- **Neural operators & surrogates:** Mesh/point-cloud networks (`[B, N_verts, C]`) and 3D Fourier Neural Operators (`[B, C, X, Y, Z]`) for fast lubrication corrections, mobility surrogates, or learned Krylov preconditioners.
+### Scientific Computing & Differentiable Physics
+- **Higher-order physical tensors:** Continuum mechanics and PDE operators naturally involve rank-3 and rank-4 tensors (e.g., elasticity stiffness $C_{ijkl}$, stress–strain relations, and batched multi-dimensional quadrature contractions).
+- **Tensor decompositions & compression:** Multi-dimensional operator kernels can be represented and compressed using Tucker / HOSVD or Tensor-Train decompositions built directly on N-D tensor contractions.
+- **Differentiable PDE solvers & inverse design:** Reverse-mode AD with an implicit adjoint linear-solve node ($A(\theta) x = b(\theta)$) enables PDE-constrained optimization, parameter identification, and physics-informed neural networks (PINNs) using exact higher-order spatial derivatives ($\nabla u$, $\nabla^2 u$).
+- **Neural operators & surrogates:** Point-cloud/mesh networks (`[B, N_points, C]`) and 3D grid operators (`[B, C, X, Y, Z]`) for learned surrogates and iterative solver preconditioning.
 
-### Computer-Aided Design (CAD) & Isogeometric Analysis (IGA-BEM)
-- **Tensor-product splines (NURBS / B-splines):** Surfaces are rank-3 control-point tensors $P_{ijc}$ contracted with 1D basis functions; trivariate NURBS volumes (used in IGA-BEM to run BEM directly on CAD geometry) are rank-4 contractions $P_{ijkc}$.
-- **Differentiable CAD optimization:** Propagating PDE/BEM objective gradients backward through spline evaluation directly to CAD control points.
+### Computational Geometry & Implicit Surfaces
+- **Tensor-product splines (NURBS / B-splines):** Parametric surfaces are rank-3 control-point tensors $P_{ijc}$ contracted with 1D basis functions; trivariate spline volumes are rank-4 contractions $P_{ijkc}$.
+- **Differentiable geometry optimization:** Propagating objective gradients backward through spline evaluation directly to control points.
 - **Implicit geometry (SDFs):** Autodiff over neural or grid-based signed distance fields yields exact surface normals ($\nabla f$) and curvature ($\nabla^2 f$).
 
 ### Computer Graphics
@@ -88,4 +88,4 @@ The v2.0 design assumes:
 ## Practical Trade-offs
 
 - **Stay on Phase 4 (`MatrixXType` + `BaseLayer`)** if the immediate goal is a compact, fast, zero-overhead C++20 MLP/CNN/surrogate library.
-- **Move to Phase 5 (`Tensor<T>` + reverse-mode AD DAG)** when you need arbitrary graph topologies (ResNets/U-Nets/Attention/GANs), higher-rank spatial/volumetric data, or differentiable physics / adjoint-BEM experimentation. A clean Eigen-backed CPU `Tensor<T>` engine (with GEMM-backed `einsum` and `im2col`/`col2im`) plus dynamic tape stays compact at a few thousand lines (~3,000–4,000 lines of modern C++20) while remaining completely dependency-light and transparent.
+- **Move to Phase 5 (`Tensor<T>` + reverse-mode AD DAG)** when you need arbitrary graph topologies (ResNets/U-Nets/Attention/GANs), higher-rank spatial/volumetric data, or differentiable physics / scientific-ML experimentation. A clean Eigen-backed CPU `Tensor<T>` engine (with GEMM-backed `einsum` and `im2col`/`col2im`) plus dynamic tape stays compact (~4,000–4,500 lines of modern C++20) while remaining completely dependency-light and transparent.

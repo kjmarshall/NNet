@@ -24,6 +24,7 @@ Mathematical derivations for batched backpropagation, activation vector-Jacobian
   - [Evaluation Metrics, Validation Splits & Early Stopping](#evaluation-metrics-validation-splits--early-stopping)
   - [Data Handlers & Feature Standardization](#data-handlers--feature-standardization)
   - [Arbitrary-Rank Tensor Engine (`Tensor<T>`)](#arbitrary-rank-tensor-engine-tensort)
+  - [Dynamic Autograd Engine (`nnet::autograd`)](#dynamic-autograd-engine-nnetautograd)
 - [Checkpointing & Safetensors Interoperability](#checkpointing--safetensors-interoperability)
 - [Benchmarks](#benchmarks)
 - [Testing & Numerical Verification](#testing--numerical-verification)
@@ -244,7 +245,7 @@ Alongside the rank-2 `BaseLayer` stack, NNet provides a row-major, Eigen-backed 
 
 - **Core container & views** ([source/nnet/tensor/tensor.hpp](./source/nnet/tensor/tensor.hpp)): `nnet::Tensor<T>` backed by shared `TensorStorage<T>` (`std::shared_ptr`) with `shape`, signed `strides`, and `offset`. Supports zero-copy `view`, `reshape` (with `-1` inference), `permute`, `transpose`, `matrixTranspose`, `squeeze`, `unsqueeze`, `slice` (start/stop/step including negative reversal), `select`, NumPy-style `broadcastTo`, `contiguous`, `clone`, and Eigen interop (`fromEigen`, `toEigenMatrix`, `toEigenVector`).
 - **Eigen-backed ops** ([source/nnet/tensor/tensor-ops.hpp](./source/nnet/tensor/tensor-ops.hpp)): broadcasted elementwise arithmetic and unary activations (`sigmoid`, `relu`, `silu`, `gelu`, `clamp`, ...), arbitrary-axis and multi-axis reductions (`sum`, `mean`, `max`, `min`, `var`, `stdDev`, `argmax`), axis-generalized numerically stable `softmax` / `logSoftmax`, broadcasted N-D batched `matmul` (zero-copy row- and column-major Eigen GEMM), `concat`, and `stack`.
-- **General Einstein summation** ([source/nnet/tensor/einsum.hpp](./source/nnet/tensor/einsum.hpp)): `nnet::einsum(equation, operands...)` supporting explicit (`"bhqd,bhkd->bhqk"`), implicit (`"ij,jk"`), ellipsis broadcasting (`"...ij,...jk->...ik"`), repeated indices (trace/diagonal), and multi-operand contractions lowered to Eigen GEMM (covering multi-head attention as well as higher-order rank 3–6 physics/BEM/FMM/CAD contractions).
+- **General Einstein summation** ([source/nnet/tensor/einsum.hpp](./source/nnet/tensor/einsum.hpp)): `nnet::einsum(equation, operands...)` supporting explicit (`"bhqd,bhkd->bhqk"`), implicit (`"ij,jk"`), ellipsis broadcasting (`"...ij,...jk->...ik"`), repeated indices (trace/diagonal), and multi-operand contractions lowered to Eigen GEMM (covering multi-head attention as well as higher-order rank 3–6 scientific/geometry contractions).
 - **Spatial unfolding & adjoint** ([source/nnet/tensor/im2col.hpp](./source/nnet/tensor/im2col.hpp)): `im2col` / `col2im` for 4-D NCHW tensors `[N, C, H, W]` with configurable kernel, stride, padding, and dilation.
 - **Native N-D Safetensors** ([source/nnet/serialization/safetensors.hpp](./source/nnet/serialization/safetensors.hpp)): `nnet::safetensors::packTensor` and `unpackTensor<T>` serialize 0-D through N-D tensors directly in little-endian row-major Safetensors format.
 
@@ -252,6 +253,23 @@ Alongside the rank-2 `BaseLayer` stack, NNet provides a row-major, Eigen-backed 
 auto q = nnet::Tensor<double>::ones({2, 4, 8, 16});
 auto k = nnet::Tensor<double>::ones({2, 4, 8, 16});
 auto attnScores = nnet::softmax(nnet::einsum("bhqd,bhkd->bhqk", q, k) / 4.0, /*axis=*/-1);
+```
+
+### Dynamic Autograd Engine (`nnet::autograd`)
+
+Layered directly on top of `Tensor<T>` (keeping `Tensor<T>` pure numeric), `nnet::autograd` provides a dynamic reverse-mode automatic differentiation DAG supporting arbitrary branching/merging graphs, higher-order derivatives, and custom VJP/adjoint nodes:
+
+- **Graph nodes & reverse pass** ([source/nnet/autograd/variable.hpp](./source/nnet/autograd/variable.hpp)): `autograd::Variable<T>` wraps `Tensor<T>` with reference-semantic graph nodes (`GradFn<T>`), iterative reverse topological sort (`backward()` and non-mutating functional `autograd::grad(...)`), thread-local RAII `NoGradGuard` / `EnableGradGuard`, and cycle-free higher-order differentiation (`createGraph = true`).
+- **Differentiable ops** ([source/nnet/autograd/autograd-ops.hpp](./source/nnet/autograd/autograd-ops.hpp)): broadcasted arithmetic (`reduceToShape`), unary math and smooth activations (`sin`, `cos`, `exp`, `log`, `tanh`, `sigmoid`, `erf`, `relu`, `silu`, `gelu`, `clamp`, `pow`), views and structural ops (`reshape`, `view`, `flatten`, `permute`, `transpose`, `slice`, `select`, `squeeze`, `unsqueeze`, `broadcastTo`, `concat`, `stack`), arbitrary/multi-axis reductions (`sum`, `mean`, `max`, `min`, `var`, `stdDev`), axis `softmax` / `logSoftmax`, batched `matmul`, differentiable `einsum`, and dual `im2col` / `col2im`.
+- **Custom VJP & implicit adjoint API** ([source/nnet/autograd/custom-op.hpp](./source/nnet/autograd/custom-op.hpp)): `applyCustomOp` for registering user-defined fused VJPs or implicit physics adjoints, plus built-in fused `logSoftmaxCrossEntropy` and implicit dense linear-system adjoint `linearSolve(A, b)` (supporting both first- and second-order differentiation without differentiating through LU factorization steps).
+- **Automated gradient verification** ([source/nnet/autograd/grad-check.hpp](./source/nnet/autograd/grad-check.hpp)): `gradCheck` and second-order `gradGradCheck` central finite-difference harnesses.
+
+```cpp
+namespace ag = nnet::autograd;
+auto x = ag::Variable<double>::scalar(0.6, /*requiresGrad=*/true);
+auto f = ag::sin(2.0 * x) + ag::exp(0.5 * x);
+auto df  = ag::grad(f, x, {}, /*createGraph=*/true);
+auto d2f = ag::grad(df, x); // exact second derivative via createGraph = true
 ```
 
 ---
@@ -319,9 +337,10 @@ Reproduce with the installed benchmark binaries (`nix build`):
 
 ## Testing & Numerical Verification
 
-The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 71 tests via `ctest` and `nix flake check`:
+The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 76 tests via `ctest` and `nix flake check`:
 
 - [test_activations.cpp](./tests/gtest/test_activations.cpp) — central finite-difference VJP checks for all 13 activations (including `SiLU` and `Sin`/SIREN), `PReLU` $\partial L / \partial \alpha$ gradient check, and extreme-value overflow stability.
+- [test_autograd.cpp](./tests/gtest/test_autograd.cpp) — diamond DAGs, shared weights, `NoGradGuard`, deep 2,000-node topological sort, automated central finite-difference `gradCheck` over all ops/`einsum`/`im2col`/`col2im`, custom VJPs (fused `logSoftmaxCrossEntropy` + implicit `linearSolve` adjoint), 2-D PDE Laplacian, and 2nd-order `gradGradCheck` (including 2nd-order implicit linear solve).
 - [test_losses.cpp](./tests/gtest/test_losses.cpp) — finite-difference gradient checks and boundary-clamping safety for all 4 loss functions.
 - [test_layers_and_init.cpp](./tests/gtest/test_layers_and_init.cpp) — `FullyConnectedLayer` and deep multi-layer end-to-end finite-difference checks over all parameters and inputs, plus Glorot, He, and SIREN initializer variance/bound verification.
 - [test_norm_dropout_residual.cpp](./tests/gtest/test_norm_dropout_residual.cpp) — central finite-difference checks for `LayerNormLayer` (including `batchSize = 1`), `BatchNorm1dLayer` (plus EMA running stats and `predict()`), `DropoutLayer` expected-value/mask/identity checks, `ResidualBlock` (identity & projection shortcuts + nested buffers), Safetensors buffer round-trip & strong exception safety, and deep ResNet convergence.
@@ -346,6 +365,7 @@ The GoogleTest suite under [tests/gtest/](./tests/gtest) runs 71 tests via `ctes
   - ~~Evaluation metrics (`accuracy`, `confusionMatrix`, `r2Score`, `mae`, `rmse`), train/val split, `EarlyStopping`, and scientific-ML activations (`SiLU`, SIREN `Sin` + `SirenInitializer`)~~
   - ~~Normalization, regularization, and residual blocks: `LayerNormLayer`, `BatchNorm1dLayer` (with non-trainable `buffers()` persisted in Safetensors), `DropoutLayer`, and `ResidualBlock`~~
   - ~~Arbitrary-rank N-D `Tensor<T>` engine with zero-copy views, broadcasting, batched `matmul`, GEMM-backed `einsum`, `im2col`/`col2im`, and native N-D Safetensors (Phase 5A)~~
+  - ~~Dynamic computation graph (DAG), reverse-mode autograd (`nnet::autograd`), `NoGradGuard`, custom VJP/implicit adjoint API (`logSoftmaxCrossEntropy`, `linearSolve`), higher-order differentiation (`createGraph = true`), and automated `gradCheck`/`gradGradCheck` (Phase 5B-1)~~
   - ~~Comprehensive exception handling and numerical finite-difference test suite~~
 - Planned (see [docs/roadmap.md](./docs/roadmap.md)):
-  - Dynamic computation graph (DAG), reverse-mode automatic differentiation, custom VJP/adjoint nodes, and composable `Module` layers over `Tensor<T>` (Phase 5B)
+  - Composable `Module` layers (`Linear`, `LayerNorm`, `Conv2D`, `MultiHeadAttention`, `ResidualBlock`) and autograd optimizers over `Variable<T>` with native N-D Safetensors checkpoints (Phase 5B-2)
