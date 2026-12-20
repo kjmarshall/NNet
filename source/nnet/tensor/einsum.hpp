@@ -319,179 +319,22 @@ template <FloatingScalar T>
     return alignToLabelOrder(cReshaped, cLabels, outLabels).contiguous();
 }
 
-} // namespace tensor::details
-
 /**
- * General Einstein summation over arbitrary-rank tensors.
- * Supports explicit ("bij,bjk->bik"), implicit ("ij,jk"), ellipsis broadcasting ("...ij,...jk->...ik"),
- * repeated indices (trace/diagonal), and multi-operand pairwise contractions lowered to Eigen GEMM.
+ * Contracts a list of already-unique-label tensors into `outLabels` (all of which must exist in
+ * `labelDims` and in at least one input operand) using single-operand fast path or greedy pairwise GEMM.
  */
 template <FloatingScalar T>
-[[nodiscard]] Tensor<T> einsum(std::string_view equation, std::span<Tensor<T> const> operands) {
-    using namespace tensor::details;
-
-    if (operands.empty()) {
-        throw std::invalid_argument("einsum requires at least one operand");
+[[nodiscard]] Tensor<T>
+contractLabeledTensors(std::vector<Tensor<T>> workTensors, std::vector<std::vector<EinsumLabel>> workLabels,
+                       std::vector<EinsumLabel> const& outLabels, std::map<EinsumLabel, std::size_t> const& labelDims) {
+    if (workTensors.empty()) {
+        throw std::invalid_argument("contractLabeledTensors requires at least one operand");
     }
-
-    const ParsedEinsum parsed = parseEinsumEquation(equation);
-    if (parsed.inputs.size() != operands.size()) {
-        throw std::invalid_argument("einsum operand count (" + std::to_string(operands.size()) +
-                                    ") does not match equation (" + std::to_string(parsed.inputs.size()) + ")");
-    }
-
-    // 1. Validate ranks and resolve broadcasted ellipsis shape across all operands.
-    bool anyEllipsis = false;
-    Shape ellipsisShape;
-    for (std::size_t idx = 0; idx < operands.size(); ++idx) {
-        auto const& sub = parsed.inputs[idx];
-        const std::size_t explicitRank = sub.prefix.size() + sub.suffix.size();
-        const std::size_t opRank = operands[idx].rank();
-        if (!sub.hasEllipsis) {
-            if (opRank != explicitRank) {
-                throw std::invalid_argument("einsum operand " + std::to_string(idx) + " rank mismatch: expected " +
-                                            std::to_string(explicitRank) + ", got " + std::to_string(opRank));
-            }
-        } else {
-            if (opRank < explicitRank) {
-                throw std::invalid_argument("einsum operand " + std::to_string(idx) +
-                                            " has fewer dimensions than explicit subscript labels");
-            }
-            const std::size_t ellRank = opRank - explicitRank;
-            Shape opEll(operands[idx].shape().begin() + static_cast<std::ptrdiff_t>(sub.prefix.size()),
-                        operands[idx].shape().begin() + static_cast<std::ptrdiff_t>(sub.prefix.size() + ellRank));
-            ellipsisShape = anyEllipsis ? broadcastShapes(ellipsisShape, opEll) : std::move(opEll);
-            anyEllipsis = true;
-        }
-    }
-
-    std::vector<EinsumLabel> ellipsisLabels;
-    ellipsisLabels.reserve(ellipsisShape.size());
-    for (std::size_t i = 0; i < ellipsisShape.size(); ++i) {
-        ellipsisLabels.push_back(ELLIPSIS_BASE + static_cast<EinsumLabel>(i));
-    }
-
-    // 2. Expand ellipsis on every operand (broadcasting ellipsis axes to ellipsisShape) and validate label dimensions.
-    std::vector<Tensor<T>> workTensors;
-    std::vector<std::vector<EinsumLabel>> workLabels;
-    workTensors.reserve(operands.size());
-    workLabels.reserve(operands.size());
-
-    std::map<EinsumLabel, std::size_t> labelDims;
-    std::map<EinsumLabel, std::size_t> letterCounts;
-
-    for (std::size_t idx = 0; idx < operands.size(); ++idx) {
-        auto const& sub = parsed.inputs[idx];
-        Tensor<T> cur = operands[idx];
-        std::vector<EinsumLabel> lbls;
-        lbls.reserve(sub.prefix.size() + ellipsisLabels.size() + sub.suffix.size());
-
-        if (sub.hasEllipsis) {
-            const std::size_t preRank = sub.prefix.size();
-            const std::size_t sufRank = sub.suffix.size();
-            const std::size_t opEllRank = cur.rank() - preRank - sufRank;
-            const std::size_t padEll = ellipsisShape.size() - opEllRank;
-
-            // Insert leading size-1 axes for ellipsis padding, then broadcast ellipsis region.
-            for (std::size_t p = 0; p < padEll; ++p) {
-                cur = cur.unsqueeze(static_cast<std::ptrdiff_t>(preRank));
-            }
-            Shape targetShape;
-            targetShape.reserve(preRank + ellipsisShape.size() + sufRank);
-            for (std::size_t i = 0; i < preRank; ++i) {
-                targetShape.push_back(operands[idx].shape()[i]);
-            }
-            targetShape.insert(targetShape.end(), ellipsisShape.begin(), ellipsisShape.end());
-            for (std::size_t i = 0; i < sufRank; ++i) {
-                targetShape.push_back(operands[idx].shape()[operands[idx].rank() - sufRank + i]);
-            }
-            if (cur.shape() != targetShape) {
-                // Zero-copy broadcast along the ellipsis region while preserving prefix/suffix strides.
-                Strides newStrides(targetShape.size(), 0);
-                for (std::size_t i = 0; i < preRank; ++i) {
-                    newStrides[i] = cur.strides()[i];
-                }
-                for (std::size_t i = 0; i < ellipsisShape.size(); ++i) {
-                    const std::size_t ax = preRank + i;
-                    newStrides[ax] = (cur.shape()[ax] == targetShape[ax]) ? cur.strides()[ax] : 0;
-                }
-                for (std::size_t i = 0; i < sufRank; ++i) {
-                    const std::size_t ax = preRank + ellipsisShape.size() + i;
-                    newStrides[ax] = cur.strides()[ax];
-                }
-                cur = Tensor<T>(cur.storage(), std::move(targetShape), std::move(newStrides), cur.offset());
-            }
-
-            lbls.insert(lbls.end(), sub.prefix.begin(), sub.prefix.end());
-            lbls.insert(lbls.end(), ellipsisLabels.begin(), ellipsisLabels.end());
-            lbls.insert(lbls.end(), sub.suffix.begin(), sub.suffix.end());
-        } else {
-            lbls = sub.prefix;
-        }
-
-        for (std::size_t ax = 0; ax < lbls.size(); ++ax) {
-            const EinsumLabel lbl = lbls[ax];
-            const std::size_t dim = cur.shape()[ax];
-            const auto it = labelDims.find(lbl);
-            if (it == labelDims.end()) {
-                labelDims.emplace(lbl, dim);
-            } else if (it->second != dim) {
-                throw std::invalid_argument("einsum: conflicting sizes (" + std::to_string(it->second) + " vs " +
-                                            std::to_string(dim) + ") for shared subscript label");
-            }
-            if (lbl < ELLIPSIS_BASE) {
-                ++letterCounts[lbl];
-            }
-        }
-
-        auto [diagTensor, uniqueLbls] = collapseDuplicateLabels(cur, lbls);
-        workTensors.push_back(std::move(diagTensor));
-        workLabels.push_back(std::move(uniqueLbls));
-    }
-
-    // 3. Determine final output labels.
-    std::vector<EinsumLabel> outLabels;
-    if (parsed.explicitOutput.has_value()) {
-        auto const& outSub = *parsed.explicitOutput;
-        if (outSub.hasEllipsis && !anyEllipsis) {
-            throw std::invalid_argument("einsum: output contains '...' without ellipsis in any input");
-        }
-        outLabels.insert(outLabels.end(), outSub.prefix.begin(), outSub.prefix.end());
-        if (outSub.hasEllipsis) {
-            outLabels.insert(outLabels.end(), ellipsisLabels.begin(), ellipsisLabels.end());
-        }
-        outLabels.insert(outLabels.end(), outSub.suffix.begin(), outSub.suffix.end());
-
-        std::vector<EinsumLabel> seenOut;
-        seenOut.reserve(outLabels.size());
-        for (EinsumLabel lbl : outLabels) {
-            if (!labelDims.contains(lbl)) {
-                throw std::invalid_argument("einsum: output subscript contains label absent from inputs");
-            }
-            if (std::ranges::find(seenOut, lbl) != seenOut.end()) {
-                throw std::invalid_argument("einsum: output subscript contains duplicate label");
-            }
-            seenOut.push_back(lbl);
-        }
-    } else {
-        // Implicit mode: ellipsis dims first, followed by single-occurrence letters in ASCII order.
-        if (anyEllipsis) {
-            outLabels.insert(outLabels.end(), ellipsisLabels.begin(), ellipsisLabels.end());
-        }
-        for (auto const& [lbl, count] : letterCounts) {
-            if (count == 1) {
-                outLabels.push_back(lbl);
-            }
-        }
-    }
-
-    // 4. Single-operand fast path (trace, diagonal, transpose, axis sum).
     if (workTensors.size() == 1) {
         auto [reduced, remLabels] = sumUnneededLabels(workTensors[0], workLabels[0], outLabels);
         return alignToLabelOrder(reduced, remLabels, outLabels).clone();
     }
 
-    // 5. Multi-operand greedy pairwise contraction minimizing intermediate tensor size.
     while (workTensors.size() > 1) {
         auto computeIntermediateLabels = [&](std::size_t p, std::size_t q) {
             std::vector<EinsumLabel> needed = outLabels;
@@ -556,6 +399,208 @@ template <FloatingScalar T>
     }
 
     return alignToLabelOrder(workTensors[0], workLabels[0], outLabels).contiguous();
+}
+
+struct EinsumOperandPlan {
+    std::vector<EinsumLabel> expandedLabels;
+    Shape expandedShape;
+    std::size_t preRank{0};
+    std::size_t sufRank{0};
+    std::size_t padEll{0};
+    bool hasEllipsis{false};
+};
+
+struct EinsumPlan {
+    Shape ellipsisShape;
+    std::vector<EinsumOperandPlan> operands;
+    std::vector<EinsumLabel> outLabels;
+    std::map<EinsumLabel, std::size_t> labelDims;
+};
+
+[[nodiscard]] inline EinsumPlan buildEinsumPlan(std::string_view equation, std::span<Shape const> operandShapes) {
+    if (operandShapes.empty()) {
+        throw std::invalid_argument("einsum requires at least one operand");
+    }
+
+    const ParsedEinsum parsed = parseEinsumEquation(equation);
+    if (parsed.inputs.size() != operandShapes.size()) {
+        throw std::invalid_argument("einsum operand count (" + std::to_string(operandShapes.size()) +
+                                    ") does not match equation (" + std::to_string(parsed.inputs.size()) + ")");
+    }
+
+    EinsumPlan plan;
+    bool anyEllipsis = false;
+    for (std::size_t idx = 0; idx < operandShapes.size(); ++idx) {
+        auto const& sub = parsed.inputs[idx];
+        const std::size_t explicitRank = sub.prefix.size() + sub.suffix.size();
+        const std::size_t opRank = operandShapes[idx].size();
+        if (!sub.hasEllipsis) {
+            if (opRank != explicitRank) {
+                throw std::invalid_argument("einsum operand " + std::to_string(idx) + " rank mismatch: expected " +
+                                            std::to_string(explicitRank) + ", got " + std::to_string(opRank));
+            }
+        } else {
+            if (opRank < explicitRank) {
+                throw std::invalid_argument("einsum operand " + std::to_string(idx) +
+                                            " has fewer dimensions than explicit subscript labels");
+            }
+            const std::size_t ellRank = opRank - explicitRank;
+            Shape opEll(operandShapes[idx].begin() + static_cast<std::ptrdiff_t>(sub.prefix.size()),
+                        operandShapes[idx].begin() + static_cast<std::ptrdiff_t>(sub.prefix.size() + ellRank));
+            plan.ellipsisShape = anyEllipsis ? broadcastShapes(plan.ellipsisShape, opEll) : std::move(opEll);
+            anyEllipsis = true;
+        }
+    }
+
+    std::vector<EinsumLabel> ellipsisLabels;
+    ellipsisLabels.reserve(plan.ellipsisShape.size());
+    for (std::size_t i = 0; i < plan.ellipsisShape.size(); ++i) {
+        ellipsisLabels.push_back(ELLIPSIS_BASE + static_cast<EinsumLabel>(i));
+    }
+
+    std::map<EinsumLabel, std::size_t> letterCounts;
+    plan.operands.reserve(operandShapes.size());
+    for (std::size_t idx = 0; idx < operandShapes.size(); ++idx) {
+        auto const& sub = parsed.inputs[idx];
+        auto const& shape = operandShapes[idx];
+        EinsumOperandPlan opPlan;
+        opPlan.preRank = sub.prefix.size();
+        opPlan.sufRank = sub.suffix.size();
+        opPlan.hasEllipsis = sub.hasEllipsis;
+
+        if (sub.hasEllipsis) {
+            const std::size_t opEllRank = shape.size() - opPlan.preRank - opPlan.sufRank;
+            opPlan.padEll = plan.ellipsisShape.size() - opEllRank;
+            opPlan.expandedShape.reserve(opPlan.preRank + plan.ellipsisShape.size() + opPlan.sufRank);
+            for (std::size_t i = 0; i < opPlan.preRank; ++i) {
+                opPlan.expandedShape.push_back(shape[i]);
+            }
+            opPlan.expandedShape.insert(opPlan.expandedShape.end(), plan.ellipsisShape.begin(),
+                                        plan.ellipsisShape.end());
+            for (std::size_t i = 0; i < opPlan.sufRank; ++i) {
+                opPlan.expandedShape.push_back(shape[shape.size() - opPlan.sufRank + i]);
+            }
+            opPlan.expandedLabels.reserve(opPlan.expandedShape.size());
+            opPlan.expandedLabels.insert(opPlan.expandedLabels.end(), sub.prefix.begin(), sub.prefix.end());
+            opPlan.expandedLabels.insert(opPlan.expandedLabels.end(), ellipsisLabels.begin(), ellipsisLabels.end());
+            opPlan.expandedLabels.insert(opPlan.expandedLabels.end(), sub.suffix.begin(), sub.suffix.end());
+        } else {
+            opPlan.expandedShape = shape;
+            opPlan.expandedLabels = sub.prefix;
+        }
+
+        for (std::size_t ax = 0; ax < opPlan.expandedLabels.size(); ++ax) {
+            const EinsumLabel lbl = opPlan.expandedLabels[ax];
+            const std::size_t dim = opPlan.expandedShape[ax];
+            const auto it = plan.labelDims.find(lbl);
+            if (it == plan.labelDims.end()) {
+                plan.labelDims.emplace(lbl, dim);
+            } else if (it->second != dim) {
+                throw std::invalid_argument("einsum: conflicting sizes (" + std::to_string(it->second) + " vs " +
+                                            std::to_string(dim) + ") for shared subscript label");
+            }
+            if (lbl < ELLIPSIS_BASE) {
+                ++letterCounts[lbl];
+            }
+        }
+        plan.operands.push_back(std::move(opPlan));
+    }
+
+    if (parsed.explicitOutput.has_value()) {
+        auto const& outSub = *parsed.explicitOutput;
+        if (outSub.hasEllipsis && !anyEllipsis) {
+            throw std::invalid_argument("einsum: output contains '...' without ellipsis in any input");
+        }
+        plan.outLabels.insert(plan.outLabels.end(), outSub.prefix.begin(), outSub.prefix.end());
+        if (outSub.hasEllipsis) {
+            plan.outLabels.insert(plan.outLabels.end(), ellipsisLabels.begin(), ellipsisLabels.end());
+        }
+        plan.outLabels.insert(plan.outLabels.end(), outSub.suffix.begin(), outSub.suffix.end());
+
+        std::vector<EinsumLabel> seenOut;
+        seenOut.reserve(plan.outLabels.size());
+        for (EinsumLabel lbl : plan.outLabels) {
+            if (!plan.labelDims.contains(lbl)) {
+                throw std::invalid_argument("einsum: output subscript contains label absent from inputs");
+            }
+            if (std::ranges::find(seenOut, lbl) != seenOut.end()) {
+                throw std::invalid_argument("einsum: output subscript contains duplicate label");
+            }
+            seenOut.push_back(lbl);
+        }
+    } else {
+        if (anyEllipsis) {
+            plan.outLabels.insert(plan.outLabels.end(), ellipsisLabels.begin(), ellipsisLabels.end());
+        }
+        for (auto const& [lbl, count] : letterCounts) {
+            if (count == 1) {
+                plan.outLabels.push_back(lbl);
+            }
+        }
+    }
+
+    return plan;
+}
+
+template <FloatingScalar T>
+[[nodiscard]] Tensor<T> expandOperandEllipsis(Tensor<T> const& operand, EinsumOperandPlan const& opPlan,
+                                              Shape const& ellipsisShape) {
+    if (!opPlan.hasEllipsis) {
+        return operand;
+    }
+    Tensor<T> cur = operand;
+    for (std::size_t p = 0; p < opPlan.padEll; ++p) {
+        cur = cur.unsqueeze(static_cast<std::ptrdiff_t>(opPlan.preRank));
+    }
+    if (cur.shape() != opPlan.expandedShape) {
+        Strides newStrides(opPlan.expandedShape.size(), 0);
+        for (std::size_t i = 0; i < opPlan.preRank; ++i) {
+            newStrides[i] = cur.strides()[i];
+        }
+        for (std::size_t i = 0; i < ellipsisShape.size(); ++i) {
+            const std::size_t ax = opPlan.preRank + i;
+            newStrides[ax] = (cur.shape()[ax] == opPlan.expandedShape[ax]) ? cur.strides()[ax] : 0;
+        }
+        for (std::size_t i = 0; i < opPlan.sufRank; ++i) {
+            const std::size_t ax = opPlan.preRank + ellipsisShape.size() + i;
+            newStrides[ax] = cur.strides()[ax];
+        }
+        cur = Tensor<T>(cur.storage(), opPlan.expandedShape, std::move(newStrides), cur.offset());
+    }
+    return cur;
+}
+
+} // namespace tensor::details
+
+/**
+ * General Einstein summation over arbitrary-rank tensors.
+ * Supports explicit ("bij,bjk->bik"), implicit ("ij,jk"), ellipsis broadcasting ("...ij,...jk->...ik"),
+ * repeated indices (trace/diagonal), and multi-operand pairwise contractions lowered to Eigen GEMM.
+ */
+template <FloatingScalar T>
+[[nodiscard]] Tensor<T> einsum(std::string_view equation, std::span<Tensor<T> const> operands) {
+    using namespace tensor::details;
+
+    std::vector<Shape> shapes;
+    shapes.reserve(operands.size());
+    for (auto const& op : operands) {
+        shapes.push_back(op.shape());
+    }
+    const EinsumPlan plan = buildEinsumPlan(equation, shapes);
+
+    std::vector<Tensor<T>> workTensors;
+    std::vector<std::vector<EinsumLabel>> workLabels;
+    workTensors.reserve(operands.size());
+    workLabels.reserve(operands.size());
+
+    for (std::size_t idx = 0; idx < operands.size(); ++idx) {
+        Tensor<T> expanded = expandOperandEllipsis(operands[idx], plan.operands[idx], plan.ellipsisShape);
+        auto [diagTensor, uniqueLbls] = collapseDuplicateLabels(expanded, plan.operands[idx].expandedLabels);
+        workTensors.push_back(std::move(diagTensor));
+        workLabels.push_back(std::move(uniqueLbls));
+    }
+
+    return contractLabeledTensors(std::move(workTensors), std::move(workLabels), plan.outLabels, plan.labelDims);
 }
 
 /// Variadic convenience overload: einsum("bij,bjk->bik", a, b).
