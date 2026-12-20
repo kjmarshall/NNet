@@ -7,6 +7,7 @@
 #include <cmath>
 #include <cstddef>
 #include <gtest/gtest.h>
+#include <limits>
 #include <numbers>
 #include <random>
 #include <stdexcept>
@@ -325,6 +326,170 @@ TEST(Autograd, HigherOrderDerivativesLaplacianHessianAndImplicitSecondOrder) {
         },
         {aMat, bVec});
     EXPECT_TRUE(hvpSolve.passed) << hvpSolve.message;
+}
+
+TEST(Autograd, AdversarialVersionSafetyNanPropagationPowZeroAndSingularSolve) {
+    // 1. In-place version counter catches mutating a leaf (or constant input) between forward and backward,
+    //    while copy-on-write on detach() prevents aliasing corruption of saved forward snapshots.
+    auto x = ag::Variable<double>::scalar(0.7, /*requiresGrad=*/true);
+    auto y = ag::sin(x);
+    {
+        ag::NoGradGuard ng;
+        // Mutating a non-leaf requiresGrad node is always forbidden even inside NoGradGuard.
+        EXPECT_THROW((void)y.mutableData(), std::logic_error);
+        // Mutating leaf x invalidates active graph `y`.
+        x.mutableData() = nnet::Tensor<double>::scalar(1.9);
+    }
+    EXPECT_THROW(y.backward(), std::runtime_error);
+    EXPECT_THROW((void)ag::grad(y, x), std::runtime_error);
+
+    // Mutating a constant input between forward and backward is also detected.
+    auto c = ag::Variable<double>::scalar(3.0, /*requiresGrad=*/false);
+    auto xc = x * c;
+    c.mutableData() = nnet::Tensor<double>::scalar(9.0);
+    EXPECT_THROW(xc.backward(), std::runtime_error);
+
+    // Mutating a detached copy of an output (e.g., exp) must NOT corrupt savedOut in the active graph.
+    auto z = ag::Variable<double>::scalar(0.5, /*requiresGrad=*/true);
+    auto ez = ag::exp(z);
+    auto detachedEz = ez.detach();
+    detachedEz.mutableData() = nnet::Tensor<double>::scalar(999.0);
+    EXPECT_NEAR(ez.item(), std::exp(0.5), 1e-12);
+    ez.backward();
+    EXPECT_NEAR(z.grad().item(), std::exp(0.5), 1e-12);
+
+    // After backward(), mutating leaf under NoGradGuard and building a fresh graph works cleanly.
+    z.zeroGrad();
+    {
+        ag::NoGradGuard ng;
+        z.mutableData() = nnet::Tensor<double>::scalar(1.1);
+    }
+    ag::exp(z).backward();
+    EXPECT_NEAR(z.grad().item(), std::exp(1.1), 1e-12);
+
+    // 2. autograd::grad validation & createGraph=false detach guarantee.
+    ag::Variable<double> undef;
+    EXPECT_THROW((void)ag::grad(undef, {z}, {}, false, /*allowUnused=*/true), std::invalid_argument);
+    EXPECT_THROW((void)ag::grad(undef, std::vector<ag::Variable<double>>{}, {}, false, true), std::invalid_argument);
+    auto constNonScalar = ag::Variable<double>::ones({2, 2}, /*requiresGrad=*/false);
+    EXPECT_THROW((void)ag::grad(constNonScalar, {z}, {}, false, /*allowUnused=*/true), std::invalid_argument);
+    auto liveGradOut = ag::Variable<double>::scalar(2.0, /*requiresGrad=*/true);
+    auto shifted = z + 1.0;
+    auto detachedGrad = ag::grad(shifted, z, liveGradOut, /*createGraph=*/false);
+    EXPECT_FALSE(detachedGrad.requiresGrad());
+    EXPECT_DOUBLE_EQ(detachedGrad.item(), 2.0);
+    auto attachedGrad = ag::grad(shifted, z, liveGradOut, /*createGraph=*/true);
+    EXPECT_TRUE(attachedGrad.requiresGrad());
+    EXPECT_DOUBLE_EQ(ag::grad(attachedGrad, liveGradOut).item(), 1.0);
+
+    // Strong exception safety in backward() when leaf shape changed without zeroGrad().
+    auto leafA = ag::Variable<double>::param(nnet::Tensor<double>::ones({2}));
+    auto leafB = ag::Variable<double>::param(nnet::Tensor<double>::ones({2}));
+    ag::sum(leafA + leafB).backward();
+    const nnet::Tensor<double> leafAGradBefore = leafA.grad().clone();
+    {
+        ag::NoGradGuard ng;
+        leafB.mutableData() = nnet::Tensor<double>::ones({1, 2});
+    }
+    auto mismatchedOut = ag::sum(leafA + ag::reshape(leafB, {2}));
+    EXPECT_THROW(mismatchedOut.backward(), std::runtime_error);
+    EXPECT_EQ(leafA.grad(), leafAGradBefore);
+
+    // Empty-axes sum/mean and reduceToShape respect NoGradGuard and reject undefined Variables.
+    EXPECT_THROW((void)ag::sum(undef, std::span<std::ptrdiff_t const>{}), std::logic_error);
+    EXPECT_THROW((void)ag::mean(undef, std::span<std::ptrdiff_t const>{}), std::logic_error);
+    {
+        ag::NoGradGuard ng;
+        EXPECT_FALSE(ag::sum(z, std::span<std::ptrdiff_t const>{}).requiresGrad());
+        EXPECT_FALSE(ag::mean(z, std::span<std::ptrdiff_t const>{}).requiresGrad());
+        EXPECT_FALSE(ag::reduceToShape(z, z.shape()).requiresGrad());
+    }
+
+    // Empty std::function VJP must be rejected by applyCustomOp.
+    ag::GradFn<double>::BackwardFn emptyVjp;
+    EXPECT_THROW((void)ag::applyCustomOp<double>("Empty", {z}, nnet::Tensor<double>::scalar(1.0), emptyVjp),
+                 std::invalid_argument);
+
+    // 3. NaN propagation through elementwise and reduction backward masks (never silently 0 or 0.5).
+    const double qnan = std::numeric_limits<double>::quiet_NaN();
+    auto nanVec = ag::Variable<double>::param(nnet::Tensor<double>::fromList({1.0, qnan, -2.0}));
+    auto finVec = ag::Variable<double>::param(nnet::Tensor<double>::fromList({0.5, 0.5, 0.5}));
+
+    auto gMaxPair = ag::grad(ag::sum(ag::maximum(nanVec, finVec)), {nanVec, finVec});
+    EXPECT_TRUE(std::isnan(gMaxPair[0].data().at(1)));
+    EXPECT_TRUE(std::isnan(gMaxPair[1].data().at(1)));
+    EXPECT_DOUBLE_EQ(gMaxPair[0].data().at(0), 1.0);
+    EXPECT_DOUBLE_EQ(gMaxPair[1].data().at(2), 1.0);
+
+    auto gMinPair = ag::grad(ag::sum(ag::minimum(nanVec, finVec)), {nanVec, finVec});
+    EXPECT_TRUE(std::isnan(gMinPair[0].data().at(1)));
+    EXPECT_TRUE(std::isnan(gMinPair[1].data().at(1)));
+
+    EXPECT_TRUE(std::isnan(ag::grad(ag::sum(ag::abs(nanVec)), nanVec).data().at(1)));
+    EXPECT_TRUE(std::isnan(ag::grad(ag::sum(ag::relu(nanVec)), nanVec).data().at(1)));
+    EXPECT_TRUE(std::isnan(ag::grad(ag::sum(ag::clamp(nanVec, -1.0, 1.0)), nanVec).data().at(1)));
+
+    auto gMaxAll = ag::grad(ag::max(nanVec), nanVec);
+    EXPECT_DOUBLE_EQ(gMaxAll.data().at(0), 0.0);
+    EXPECT_TRUE(std::isnan(gMaxAll.data().at(1)));
+    EXPECT_DOUBLE_EQ(gMaxAll.data().at(2), 0.0);
+
+    auto gMinAll = ag::grad(ag::min(nanVec), nanVec);
+    EXPECT_TRUE(std::isnan(gMinAll.data().at(1)));
+
+    // Axis max/min: NaN slice propagates NaN to its NaN entry while clean slice splits ties accurately.
+    auto mixed2D =
+        ag::Variable<double>::param(nnet::Tensor<double>::fromVector({2.0, 5.0, 5.0, 1.0, qnan, 3.0}, {2, 3}));
+    auto gMaxAx = ag::grad(ag::sum(ag::max(mixed2D, 1)), mixed2D);
+    EXPECT_DOUBLE_EQ(gMaxAx.data().at(0, 0), 0.0);
+    EXPECT_DOUBLE_EQ(gMaxAx.data().at(0, 1), 0.5);
+    EXPECT_DOUBLE_EQ(gMaxAx.data().at(0, 2), 0.5);
+    EXPECT_DOUBLE_EQ(gMaxAx.data().at(1, 0), 0.0);
+    EXPECT_TRUE(std::isnan(gMaxAx.data().at(1, 1)));
+    EXPECT_DOUBLE_EQ(gMaxAx.data().at(1, 2), 0.0);
+
+    // 4. pow(a, b) boundary gradients at a == 0 (both 1st and 2nd order finite, no 0 * inf NaN).
+    auto baseZero = ag::Variable<double>::param(nnet::Tensor<double>::fromList({0.0, 0.0, 2.0}));
+    auto expVals = ag::Variable<double>::param(nnet::Tensor<double>::fromList({0.0, 2.0, 3.0}));
+    auto powOut = ag::sum(ag::pow(baseZero, expVals));
+    auto powGrads = ag::grad(powOut, {baseZero, expVals}, {}, /*createGraph=*/true);
+    // d(a^b)/da at (0,0)=0, at (0,2)=0, at (2,3)=12.
+    EXPECT_DOUBLE_EQ(powGrads[0].data().at(0), 0.0);
+    EXPECT_DOUBLE_EQ(powGrads[0].data().at(1), 0.0);
+    EXPECT_NEAR(powGrads[0].data().at(2), 12.0, 1e-12);
+    // d(a^b)/db at (0,2)=0 (limit a^b ln a -> 0), at (2,3)=8 ln 2.
+    EXPECT_DOUBLE_EQ(powGrads[1].data().at(1), 0.0);
+    EXPECT_NEAR(powGrads[1].data().at(2), 8.0 * std::log(2.0), 1e-12);
+    // 2nd derivative of d(a^b)/da wrt a stays finite (0 at (0,0), 2 at (0,2), 12 at (2,3)).
+    auto powD2a = ag::grad(ag::sum(powGrads[0]), baseZero);
+    EXPECT_DOUBLE_EQ(powD2a.data().at(0), 0.0);
+    EXPECT_NEAR(powD2a.data().at(1), 2.0, 1e-12);
+    EXPECT_NEAR(powD2a.data().at(2), 12.0, 1e-12);
+
+    // 5. linearSolve rejects both zero-RHS exact singular and numerically rank-deficient matrices.
+    auto rankDef1 = ag::Variable<double>::param(nnet::Tensor<double>::fromVector({1.0, 1.0, 1.0, 1.0}, {2, 2}));
+    auto zeroRhs = ag::Variable<double>::zeros({2}, /*requiresGrad=*/true);
+    EXPECT_THROW((void)ag::linearSolve(rankDef1, zeroRhs), std::runtime_error);
+
+    auto rankDef3 = ag::Variable<double>::param(
+        nnet::Tensor<double>::fromVector({1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0}, {3, 3}));
+    auto rhs3 = ag::Variable<double>::param(nnet::Tensor<double>::fromList({1.0, 2.0, 3.0}));
+    EXPECT_THROW((void)ag::linearSolve(rankDef3, rhs3), std::runtime_error);
+
+    // 6. gradCheck & gradGradCheck succeed even inside NoGradGuard, and reject float eps underflow.
+    {
+        ag::NoGradGuard ng;
+        auto q = ag::Variable<double>::scalar(0.8, /*requiresGrad=*/true);
+        const auto gc = ag::gradCheck([](std::vector<ag::Variable<double>> const& in) { return ag::sin(in[0]); }, {q});
+        EXPECT_TRUE(gc.passed) << gc.message;
+        const auto ggc =
+            ag::gradGradCheck([](std::vector<ag::Variable<double>> const& in) { return ag::sin(in[0]); }, {q});
+        EXPECT_TRUE(ggc.passed) << ggc.message;
+    }
+    auto fVar = ag::Variable<float>::scalar(1.0F, /*requiresGrad=*/true);
+    EXPECT_THROW((void)ag::gradCheck([](std::vector<ag::Variable<float>> const& in) { return ag::square(in[0]); },
+                                     {fVar}, {.eps = 1e-50}),
+                 std::invalid_argument);
 }
 
 } // namespace

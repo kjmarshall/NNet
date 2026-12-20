@@ -9,44 +9,12 @@
 #include <cmath>
 #include <cstddef>
 #include <Eigen/LU>
-#include <memory>
+#include <limits>
 #include <stdexcept>
-#include <string>
 #include <utility>
 #include <vector>
 
 namespace nnet::autograd {
-
-/**
- * Registers a custom differentiable operation with a user-supplied VJP closure onto the autograd DAG.
- *
- * `vjpFn` receives the upstream sensitivity `Variable<T> const& gradOut` (matching `forwardOutput.shape()`)
- * and must return a `std::vector<Variable<T>>` with one gradient per entry in `inputs`
- * (an undefined `Variable<T>{}` may be returned for inputs with `!requiresGrad()`).
- *
- * When `isGradEnabled()` is false or no input requires gradients, returns a constant Variable with
- * zero graph allocation overhead.
- */
-template <FloatingScalar T, typename VjpFn>
-[[nodiscard]] Variable<T> applyCustomOp(std::string name, std::vector<Variable<T>> inputs, Tensor<T> forwardOutput,
-                                        VjpFn&& vjpFn) {
-    bool anyReqGrad = false;
-    for (auto const& inp : inputs) {
-        if (!inp.defined()) {
-            throw std::invalid_argument("applyCustomOp '" + name + "' received an undefined input Variable");
-        }
-        anyReqGrad = anyReqGrad || inp.requiresGrad();
-    }
-    if (!isGradEnabled() || !anyReqGrad) {
-        return Variable<T>::constant(std::move(forwardOutput));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = std::move(name),
-        .inputs = std::move(inputs),
-        .backwardFn = std::forward<VjpFn>(vjpFn),
-    });
-    return Variable<T>::makeNode(std::move(forwardOutput), std::move(fn));
-}
 
 /**
  * Fused numerically stable LogSoftMax + Cross-Entropy loss along `axis`, averaged over all
@@ -172,6 +140,11 @@ template <FloatingScalar T> [[nodiscard]] Tensor<T> solveDenseBatched(Tensor<T> 
                 throw std::runtime_error("linearSolve encountered non-finite input entries");
             }
             const Eigen::PartialPivLU<EigenMat> lu(aMat);
+            const T minDiag = lu.matrixLU().diagonal().cwiseAbs().minCoeff();
+            const T rcond = lu.rcond();
+            if (minDiag == T{0} || !std::isfinite(rcond) || rcond < std::numeric_limits<T>::epsilon()) {
+                throw std::runtime_error("linearSolve encountered singular or numerically ill-conditioned matrix A");
+            }
             const EigenMat xE = lu.solve(bE);
             if (!xE.allFinite()) {
                 throw std::runtime_error("linearSolve encountered singular or numerically ill-conditioned matrix A");
@@ -221,6 +194,9 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> linearSolve(Variable<T> co
     }
 
     Tensor<T> xData = details::solveDenseBatched(a.data(), b.data());
+    if (!isGradEnabled() || (!a.requiresGrad() && !b.requiresGrad())) {
+        return Variable<T>::constant(std::move(xData));
+    }
     Tensor<T> savedX = xData;
     const Shape aShape = a.shape();
     const Shape bShape = b.shape();

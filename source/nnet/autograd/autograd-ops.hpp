@@ -12,7 +12,9 @@
 #include <cmath>
 #include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <memory>
 #include <numbers>
@@ -134,6 +136,91 @@ template <FloatingScalar T> void copyIntoView(Tensor<T> const& src, Tensor<T>& d
     }
 }
 
+/// Evaluates a predicate over two tensors broadcasted to `outShape`, returning a flat 0/1 mask and anyTrue flag.
+template <FloatingScalar T, typename Pred>
+[[nodiscard]] std::pair<std::shared_ptr<std::vector<std::uint8_t> const>, bool>
+buildBinaryPredicateMask(Tensor<T> const& a, Tensor<T> const& b, Shape const& outShape, Pred&& pred) {
+    const Tensor<T> aView = a.broadcastTo(outShape);
+    const Tensor<T> bView = b.broadcastTo(outShape);
+    const std::size_t n = aView.numel();
+    auto mask = std::make_shared<std::vector<std::uint8_t>>(n, 0U);
+    bool anyTrue = false;
+    if (n == 0) {
+        return {std::move(mask), false};
+    }
+    if (outShape.empty()) {
+        const bool flag = pred(aView.item(), bView.item());
+        (*mask)[0] = flag ? 1U : 0U;
+        return {std::move(mask), flag};
+    }
+    std::vector<std::size_t> coord(outShape.size(), 0);
+    auto offA = static_cast<std::ptrdiff_t>(aView.offset());
+    auto offB = static_cast<std::ptrdiff_t>(bView.offset());
+    T const* baseA = aView.constStorage()->data();
+    T const* baseB = bView.constStorage()->data();
+    for (std::size_t i = 0; i < n; ++i) {
+        if (pred(baseA[offA], baseB[offB])) {
+            (*mask)[i] = 1U;
+            anyTrue = true;
+        }
+        (void)nnet::tensor::details::advanceCoord2(coord, outShape, aView.strides(), offA, bView.strides(), offB);
+    }
+    return {std::move(mask), anyTrue};
+}
+
+/**
+ * Higher-order differentiable elementwise branch selection (double-where safe: never multiplies by 0,
+ * so unselected inf/NaN entries cannot contaminate selected gradients).
+ */
+template <FloatingScalar T>
+[[nodiscard]] Variable<T> selectWhere(std::shared_ptr<std::vector<std::uint8_t> const> cond, Shape const& shape,
+                                      Variable<T> const& onTrue, Variable<T> const& onFalse) {
+    const Tensor<T> trueView = onTrue.data().broadcastTo(shape);
+    const Tensor<T> falseView = onFalse.data().broadcastTo(shape);
+    const std::size_t n = trueView.numel();
+    if (cond->size() != n) {
+        throw std::invalid_argument("selectWhere condition mask size does not match shape numel");
+    }
+
+    Tensor<T> outData(shape, T{0});
+    if (n > 0) {
+        if (shape.empty()) {
+            outData.data()[0] = ((*cond)[0] != 0U) ? trueView.item() : falseView.item();
+        } else {
+            std::vector<std::size_t> coord(shape.size(), 0);
+            auto offT = static_cast<std::ptrdiff_t>(trueView.offset());
+            auto offF = static_cast<std::ptrdiff_t>(falseView.offset());
+            T const* baseT = trueView.constStorage()->data();
+            T const* baseF = falseView.constStorage()->data();
+            T* outPtr = outData.data();
+            for (std::size_t i = 0; i < n; ++i) {
+                outPtr[i] = ((*cond)[i] != 0U) ? baseT[offT] : baseF[offF];
+                (void)nnet::tensor::details::advanceCoord2(coord, shape, trueView.strides(), offT, falseView.strides(),
+                                                           offF);
+            }
+        }
+    }
+
+    const Shape trueShape = onTrue.shape();
+    const Shape falseShape = onFalse.shape();
+    const bool trueReq = onTrue.requiresGrad();
+    const bool falseReq = onFalse.requiresGrad();
+    return applyCustomOp<T>(
+        "SelectWhere", {onTrue, onFalse}, std::move(outData),
+        [cond = std::move(cond), shape, trueShape, falseShape, trueReq,
+         falseReq](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+            Variable<T> gradTrue;
+            Variable<T> gradFalse;
+            if (trueReq) {
+                gradTrue = reduceToShape(selectWhere(cond, shape, gradOut, Variable<T>::zeros(shape)), trueShape);
+            }
+            if (falseReq) {
+                gradFalse = reduceToShape(selectWhere(cond, shape, Variable<T>::zeros(shape), gradOut), falseShape);
+            }
+            return {std::move(gradTrue), std::move(gradFalse)};
+        });
+}
+
 /// Differentiable adjoint of `slice(x, slices)`: embeds `gradOut` into a zero tensor of `targetShape`.
 template <FloatingScalar T>
 [[nodiscard]] Variable<T> sliceScatter(Variable<T> const& src, Shape const& targetShape,
@@ -141,17 +228,10 @@ template <FloatingScalar T>
     Tensor<T> outData = Tensor<T>::zeros(targetShape);
     Tensor<T> dstView = outData.slice(std::span<Slice const>(slices));
     copyIntoView(src.data(), dstView);
-    if (!isGradEnabled() || !src.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "SliceScatter",
-        .inputs = {src},
-        .backwardFn = [slices](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {slice(gradOut, std::span<Slice const>(slices))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("SliceScatter", {src}, std::move(outData),
+                            [slices](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {slice(gradOut, std::span<Slice const>(slices))};
+                            });
 }
 
 /// Differentiable adjoint of `select(x, axis, index)`.
@@ -161,17 +241,10 @@ template <FloatingScalar T>
     Tensor<T> outData = Tensor<T>::zeros(targetShape);
     Tensor<T> dstView = outData.select(axis, index);
     copyIntoView(src.data(), dstView);
-    if (!isGradEnabled() || !src.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "SelectScatter",
-        .inputs = {src},
-        .backwardFn = [axis, index](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {select(gradOut, axis, index)};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("SelectScatter", {src}, std::move(outData),
+                            [axis, index](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {select(gradOut, axis, index)};
+                            });
 }
 
 /// Forward declaration for mutually dual diagonal extraction / scattering used by differentiable einsum.
@@ -184,20 +257,15 @@ template <FloatingScalar T>
 collapseDiagonalVar(Variable<T> const& x, std::vector<nnet::tensor::details::EinsumLabel> const& expandedLabels) {
     auto [diagData, uniqueLbls] = nnet::tensor::details::collapseDuplicateLabels(x.data(), expandedLabels);
     if (uniqueLbls.size() == expandedLabels.size()) {
-        return {x, std::move(uniqueLbls)};
-    }
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return {Variable<T>::constant(std::move(diagData)), std::move(uniqueLbls)};
+        return {isGradEnabled() ? x : x.detach(), std::move(uniqueLbls)};
     }
     const Shape origShape = x.shape();
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "CollapseDiagonal",
-        .inputs = {x},
-        .backwardFn = [origShape, expandedLabels](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {scatterDiagonalVar(gradOut, origShape, expandedLabels)};
-        },
-    });
-    return {Variable<T>::makeNode(std::move(diagData), std::move(fn)), std::move(uniqueLbls)};
+    Variable<T> node =
+        applyCustomOp<T>("CollapseDiagonal", {x}, std::move(diagData),
+                         [origShape, expandedLabels](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                             return {scatterDiagonalVar(gradOut, origShape, expandedLabels)};
+                         });
+    return {std::move(node), std::move(uniqueLbls)};
 }
 
 template <FloatingScalar T>
@@ -207,17 +275,10 @@ template <FloatingScalar T>
     auto [diagView, uniqueLbls] = nnet::tensor::details::collapseDuplicateLabels(outData, expandedLabels);
     (void)uniqueLbls;
     copyIntoView(diagGrad.data(), diagView);
-    if (!isGradEnabled() || !diagGrad.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "ScatterDiagonal",
-        .inputs = {diagGrad},
-        .backwardFn = [expandedLabels](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {collapseDiagonalVar(gradOut, expandedLabels).first};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("ScatterDiagonal", {diagGrad}, std::move(outData),
+                            [expandedLabels](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {collapseDiagonalVar(gradOut, expandedLabels).first};
+                            });
 }
 
 /// Differentiable general contraction on unique-label Variables (VJP expressed via recursive calls to itself).
@@ -231,23 +292,16 @@ contractLabeledVariables(std::vector<Variable<T>> const& workVars,
 
     std::vector<Tensor<T>> workData;
     workData.reserve(workVars.size());
-    bool anyReqGrad = false;
     for (auto const& v : workVars) {
         workData.push_back(v.data());
-        anyReqGrad = anyReqGrad || v.requiresGrad();
     }
 
     Tensor<T> outData =
         nnet::tensor::details::contractLabeledTensors(std::move(workData), workLabels, outLabels, labelDims);
-    if (!isGradEnabled() || !anyReqGrad) {
-        return Variable<T>::constant(std::move(outData));
-    }
 
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "EinsumContract",
-        .inputs = workVars,
-        .backwardFn = [workVars, workLabels, outLabels,
-                       labelDims](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+    return applyCustomOp<T>(
+        "EinsumContract", workVars, std::move(outData),
+        [workVars, workLabels, outLabels, labelDims](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
             std::vector<Variable<T>> grads(workVars.size());
             for (std::size_t k = 0; k < workVars.size(); ++k) {
                 if (!workVars[k].requiresGrad()) {
@@ -304,9 +358,88 @@ contractLabeledVariables(std::vector<Variable<T>> const& workVars,
                 grads[k] = std::move(gk);
             }
             return grads;
-        },
+        });
+}
+
+/// Shared implementation for elementwise maximum / minimum with tie splitting and explicit NaN propagation.
+template <FloatingScalar T, bool IsMax>
+[[nodiscard]] Variable<T> binaryExtremum(Variable<T> const& a, Variable<T> const& b) {
+    Tensor<T> outData = IsMax ? nnet::maximum(a.data(), b.data()) : nnet::minimum(a.data(), b.data());
+    if (!isGradEnabled() || (!a.requiresGrad() && !b.requiresGrad())) {
+        return Variable<T>::constant(std::move(outData));
+    }
+    const Shape aShape = a.shape();
+    const Shape bShape = b.shape();
+    const bool aReq = a.requiresGrad();
+    const bool bReq = b.requiresGrad();
+    Tensor<T> maskA = nnet::tensor::details::applyBinary(a.data(), b.data(), [](T x, T y) {
+        if (std::isnan(x) || std::isnan(y)) {
+            return std::numeric_limits<T>::quiet_NaN();
+        }
+        if constexpr (IsMax) {
+            return (x > y) ? T{1} : ((x < y) ? T{0} : static_cast<T>(0.5));
+        } else {
+            return (x < y) ? T{1} : ((x > y) ? T{0} : static_cast<T>(0.5));
+        }
     });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    Tensor<T> maskB = nnet::sub(Tensor<T>::ones(maskA.shape()), maskA);
+    return applyCustomOp<T>(
+        IsMax ? "Maximum" : "Minimum", {a, b}, std::move(outData),
+        [maskA = std::move(maskA), maskB = std::move(maskB), aShape, bShape, aReq,
+         bReq](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+            return {aReq ? reduceToShape(mul(gradOut, Variable<T>::constant(maskA)), aShape) : Variable<T>{},
+                    bReq ? reduceToShape(mul(gradOut, Variable<T>::constant(maskB)), bShape) : Variable<T>{}};
+        });
+}
+
+/// Shared implementation for full-tensor max / min reductions with tie splitting and NaN propagation.
+template <FloatingScalar T, bool IsMax> [[nodiscard]] Variable<T> extremumAll(Variable<T> const& x) {
+    Tensor<T> outData = IsMax ? nnet::max(x.data()) : nnet::min(x.data());
+    if (!isGradEnabled() || !x.requiresGrad()) {
+        return Variable<T>::constant(std::move(outData));
+    }
+    const T extVal = outData.item();
+    Tensor<T> mask;
+    if (std::isnan(extVal)) {
+        mask = nnet::tensor::details::applyUnary(
+            x.data(), [](T v) { return std::isnan(v) ? std::numeric_limits<T>::quiet_NaN() : T{0}; });
+    } else {
+        mask = nnet::tensor::details::applyUnary(x.data(), [extVal](T v) { return (v == extVal) ? T{1} : T{0}; });
+        const T tieCount = nnet::sum(mask).item();
+        if (tieCount > T{0}) {
+            mask = nnet::div(mask, Tensor<T>::scalar(tieCount));
+        }
+    }
+    return applyCustomOp<T>(IsMax ? "MaxAll" : "MinAll", {x}, std::move(outData),
+                            [mask = std::move(mask)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {mul(broadcastTo(gradOut, mask.shape()), Variable<T>::constant(mask))};
+                            });
+}
+
+/// Shared implementation for axis max / min reductions with tie splitting and per-slice NaN propagation.
+template <FloatingScalar T, bool IsMax>
+[[nodiscard]] Variable<T> extremumAxis(Variable<T> const& x, std::ptrdiff_t axis, bool keepdim) {
+    const std::size_t normAx = nnet::tensor::details::normalizeAxis(axis, x.rank());
+    Tensor<T> outData = IsMax ? nnet::max(x.data(), axis, keepdim) : nnet::min(x.data(), axis, keepdim);
+    if (!isGradEnabled() || !x.requiresGrad()) {
+        return Variable<T>::constant(std::move(outData));
+    }
+    const Tensor<T> extKeep = keepdim ? outData : outData.unsqueeze(static_cast<std::ptrdiff_t>(normAx));
+    const Tensor<T> hits = nnet::tensor::details::applyBinary(
+        x.data(), extKeep, [](T v, T m) { return (!std::isnan(m) && v == m) ? T{1} : T{0}; });
+    const Tensor<T> tieCounts = nnet::sum(hits, static_cast<std::ptrdiff_t>(normAx), /*keepdim=*/true);
+    const Tensor<T> normMask =
+        nnet::tensor::details::applyBinary(hits, tieCounts, [](T h, T c) { return (c > T{0}) ? (h / c) : T{0}; });
+    const Tensor<T> nanMask = nnet::tensor::details::applyBinary(x.data(), extKeep, [](T v, T m) {
+        return (std::isnan(m) && std::isnan(v)) ? std::numeric_limits<T>::quiet_NaN() : T{0};
+    });
+    Tensor<T> mask = nnet::add(normMask, nanMask);
+    return applyCustomOp<T>(
+        IsMax ? "MaxAxis" : "MinAxis", {x}, std::move(outData),
+        [mask = std::move(mask), normAx, keepdim](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+            Variable<T> g = keepdim ? gradOut : unsqueeze(gradOut, static_cast<std::ptrdiff_t>(normAx));
+            return {mul(broadcastTo(g, mask.shape()), Variable<T>::constant(mask))};
+        });
 }
 
 } // namespace details
@@ -318,7 +451,7 @@ contractLabeledVariables(std::vector<Variable<T>> const& workVars,
 /// Differentiably sums out broadcasted leading and singleton axes so `grad` matches `targetShape`.
 template <FloatingScalar T> [[nodiscard]] Variable<T> reduceToShape(Variable<T> const& grad, Shape const& targetShape) {
     if (grad.shape() == targetShape) {
-        return grad;
+        return isGradEnabled() ? grad : grad.detach();
     }
     if (grad.rank() < targetShape.size()) {
         throw std::invalid_argument("reduceToShape: gradient rank is smaller than targetShape rank");
@@ -354,161 +487,86 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> reduceToShape(Variable<T> 
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> add(Variable<T> const& a, Variable<T> const& b) {
     Tensor<T> outData = nnet::add(a.data(), b.data());
-    if (!isGradEnabled() || (!a.requiresGrad() && !b.requiresGrad())) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const Shape aShape = a.shape();
     const Shape bShape = b.shape();
     const bool aReq = a.requiresGrad();
     const bool bReq = b.requiresGrad();
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Add",
-        .inputs = {a, b},
-        .backwardFn = [aShape, bShape, aReq, bReq](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {aReq ? reduceToShape(gradOut, aShape) : Variable<T>{},
-                    bReq ? reduceToShape(gradOut, bShape) : Variable<T>{}};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Add", {a, b}, std::move(outData),
+                            [aShape, bShape, aReq, bReq](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {aReq ? reduceToShape(gradOut, aShape) : Variable<T>{},
+                                        bReq ? reduceToShape(gradOut, bShape) : Variable<T>{}};
+                            });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> sub(Variable<T> const& a, Variable<T> const& b) {
     Tensor<T> outData = nnet::sub(a.data(), b.data());
-    if (!isGradEnabled() || (!a.requiresGrad() && !b.requiresGrad())) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const Shape aShape = a.shape();
     const Shape bShape = b.shape();
     const bool aReq = a.requiresGrad();
     const bool bReq = b.requiresGrad();
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Sub",
-        .inputs = {a, b},
-        .backwardFn = [aShape, bShape, aReq, bReq](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {aReq ? reduceToShape(gradOut, aShape) : Variable<T>{},
-                    bReq ? reduceToShape(neg(gradOut), bShape) : Variable<T>{}};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Sub", {a, b}, std::move(outData),
+                            [aShape, bShape, aReq, bReq](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {aReq ? reduceToShape(gradOut, aShape) : Variable<T>{},
+                                        bReq ? reduceToShape(neg(gradOut), bShape) : Variable<T>{}};
+                            });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> mul(Variable<T> const& a, Variable<T> const& b) {
     Tensor<T> outData = nnet::mul(a.data(), b.data());
-    if (!isGradEnabled() || (!a.requiresGrad() && !b.requiresGrad())) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const Shape aShape = a.shape();
     const Shape bShape = b.shape();
     const bool aReq = a.requiresGrad();
     const bool bReq = b.requiresGrad();
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Mul",
-        .inputs = {a, b},
-        .backwardFn = [a, b, aShape, bShape, aReq, bReq](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {aReq ? reduceToShape(mul(gradOut, b), aShape) : Variable<T>{},
-                    bReq ? reduceToShape(mul(gradOut, a), bShape) : Variable<T>{}};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Mul", {a, b}, std::move(outData),
+                            [a, b, aShape, bShape, aReq, bReq](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {aReq ? reduceToShape(mul(gradOut, b), aShape) : Variable<T>{},
+                                        bReq ? reduceToShape(mul(gradOut, a), bShape) : Variable<T>{}};
+                            });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> div(Variable<T> const& a, Variable<T> const& b) {
     Tensor<T> outData = nnet::div(a.data(), b.data());
-    if (!isGradEnabled() || (!a.requiresGrad() && !b.requiresGrad())) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const Shape aShape = a.shape();
     const Shape bShape = b.shape();
     const bool aReq = a.requiresGrad();
     const bool bReq = b.requiresGrad();
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Div",
-        .inputs = {a, b},
-        .backwardFn = [a, b, aShape, bShape, aReq, bReq](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            Variable<T> gradA;
-            Variable<T> gradB;
-            if (aReq) {
-                gradA = reduceToShape(div(gradOut, b), aShape);
-            }
-            if (bReq) {
-                gradB = reduceToShape(neg(div(mul(gradOut, a), square(b))), bShape);
-            }
-            return {std::move(gradA), std::move(gradB)};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Div", {a, b}, std::move(outData),
+                            [a, b, aShape, bShape, aReq, bReq](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                Variable<T> gradA;
+                                Variable<T> gradB;
+                                if (aReq) {
+                                    gradA = reduceToShape(div(gradOut, b), aShape);
+                                }
+                                if (bReq) {
+                                    gradB = reduceToShape(neg(div(mul(gradOut, a), square(b))), bShape);
+                                }
+                                return {std::move(gradA), std::move(gradB)};
+                            });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> maximum(Variable<T> const& a, Variable<T> const& b) {
-    Tensor<T> outData = nnet::maximum(a.data(), b.data());
-    if (!isGradEnabled() || (!a.requiresGrad() && !b.requiresGrad())) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    const Shape aShape = a.shape();
-    const Shape bShape = b.shape();
-    const bool aReq = a.requiresGrad();
-    const bool bReq = b.requiresGrad();
-    Tensor<T> maskA = nnet::tensor::details::applyBinary(
-        a.data(), b.data(), [](T x, T y) { return (x > y) ? T{1} : ((x < y) ? T{0} : static_cast<T>(0.5)); });
-    Tensor<T> maskB = nnet::sub(Tensor<T>::ones(maskA.shape()), maskA);
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Maximum",
-        .inputs = {a, b},
-        .backwardFn = [maskA = std::move(maskA), maskB = std::move(maskB), aShape, bShape, aReq,
-                       bReq](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {aReq ? reduceToShape(mul(gradOut, Variable<T>::constant(maskA)), aShape) : Variable<T>{},
-                    bReq ? reduceToShape(mul(gradOut, Variable<T>::constant(maskB)), bShape) : Variable<T>{}};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return details::binaryExtremum<T, true>(a, b);
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> minimum(Variable<T> const& a, Variable<T> const& b) {
-    Tensor<T> outData = nnet::minimum(a.data(), b.data());
-    if (!isGradEnabled() || (!a.requiresGrad() && !b.requiresGrad())) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    const Shape aShape = a.shape();
-    const Shape bShape = b.shape();
-    const bool aReq = a.requiresGrad();
-    const bool bReq = b.requiresGrad();
-    Tensor<T> maskA = nnet::tensor::details::applyBinary(
-        a.data(), b.data(), [](T x, T y) { return (x < y) ? T{1} : ((x > y) ? T{0} : static_cast<T>(0.5)); });
-    Tensor<T> maskB = nnet::sub(Tensor<T>::ones(maskA.shape()), maskA);
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Minimum",
-        .inputs = {a, b},
-        .backwardFn = [maskA = std::move(maskA), maskB = std::move(maskB), aShape, bShape, aReq,
-                       bReq](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {aReq ? reduceToShape(mul(gradOut, Variable<T>::constant(maskA)), aShape) : Variable<T>{},
-                    bReq ? reduceToShape(mul(gradOut, Variable<T>::constant(maskB)), bShape) : Variable<T>{}};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return details::binaryExtremum<T, false>(a, b);
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> pow(Variable<T> const& x, T exponent) {
     Tensor<T> outData = nnet::pow(x.data(), exponent);
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "PowScalar",
-        .inputs = {x},
-        .backwardFn = [x, exponent](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            if (exponent == T{0}) {
-                return {Variable<T>::zeros(x.shape())};
-            }
-            if (exponent == T{1}) {
-                return {gradOut};
-            }
-            if (exponent == T{2}) {
-                return {mul(gradOut, mul(x, Variable<T>::scalar(T{2})))};
-            }
-            return {mul(gradOut, mul(Variable<T>::scalar(exponent), pow(x, exponent - T{1})))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("PowScalar", {x}, std::move(outData),
+                            [x, exponent](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                if (exponent == T{0}) {
+                                    return {Variable<T>::zeros(x.shape())};
+                                }
+                                if (exponent == T{1}) {
+                                    return {gradOut};
+                                }
+                                if (exponent == T{2}) {
+                                    return {mul(gradOut, mul(x, Variable<T>::scalar(T{2})))};
+                                }
+                                return {mul(gradOut, mul(Variable<T>::scalar(exponent), pow(x, exponent - T{1})))};
+                            });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> pow(Variable<T> const& a, Variable<T> const& b) {
@@ -518,27 +576,47 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> pow(Variable<T> const& a, 
     }
     const Shape aShape = a.shape();
     const Shape bShape = b.shape();
+    const Shape outShape = outData.shape();
     const bool aReq = a.requiresGrad();
     const bool bReq = b.requiresGrad();
     Tensor<T> savedOut = outData;
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Pow",
-        .inputs = {a, b},
-        .backwardFn = [a, b, aShape, bShape, aReq, bReq,
-                       savedOut = std::move(savedOut)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+    return applyCustomOp<T>(
+        "Pow", {a, b}, std::move(outData),
+        [a, b, aShape, bShape, outShape, aReq, bReq,
+         savedOut = std::move(savedOut)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
             Variable<T> gradA;
             Variable<T> gradB;
             if (aReq) {
-                gradA = reduceToShape(mul(gradOut, mul(b, pow(a, sub(b, Variable<T>::scalar(T{1}))))), aShape);
+                auto [bZeroMask, anyBZero] = details::buildBinaryPredicateMask(
+                    a.data(), b.data(), outShape, [](T /*av*/, T bv) { return bv == T{0}; });
+                if (!anyBZero) {
+                    gradA = reduceToShape(mul(gradOut, mul(b, pow(a, sub(b, Variable<T>::scalar(T{1}))))), aShape);
+                } else {
+                    const Variable<T> onesVar = Variable<T>::ones(outShape);
+                    const Variable<T> aSafe = details::selectWhere(bZeroMask, outShape, onesVar, a);
+                    const Variable<T> bSafe = details::selectWhere(bZeroMask, outShape, onesVar, b);
+                    const Variable<T> rawGradA = mul(b, pow(aSafe, sub(bSafe, Variable<T>::scalar(T{1}))));
+                    const Variable<T> safeGradA =
+                        details::selectWhere(bZeroMask, outShape, Variable<T>::zeros(outShape), rawGradA);
+                    gradA = reduceToShape(mul(gradOut, safeGradA), aShape);
+                }
             }
             if (bReq) {
                 const Variable<T> yVar = isGradEnabled() ? pow(a, b) : Variable<T>::constant(savedOut);
-                gradB = reduceToShape(mul(gradOut, mul(yVar, log(a))), bShape);
+                auto [zeroMask, anyZeroBasePosExp] = details::buildBinaryPredicateMask(
+                    a.data(), b.data(), outShape, [](T av, T bv) { return av == T{0} && bv > T{0}; });
+                if (!anyZeroBasePosExp) {
+                    gradB = reduceToShape(mul(gradOut, mul(yVar, log(a))), bShape);
+                } else {
+                    const Variable<T> aSafe = details::selectWhere(zeroMask, outShape, Variable<T>::ones(outShape), a);
+                    const Variable<T> rawGradB = mul(yVar, log(aSafe));
+                    const Variable<T> safeGradB =
+                        details::selectWhere(zeroMask, outShape, Variable<T>::zeros(outShape), rawGradB);
+                    gradB = reduceToShape(mul(gradOut, safeGradB), bShape);
+                }
             }
             return {std::move(gradA), std::move(gradB)};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+        });
 }
 
 // ============================================================================
@@ -547,15 +625,8 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> pow(Variable<T> const& a, 
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> neg(Variable<T> const& x) {
     Tensor<T> outData = nnet::neg(x.data());
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Neg",
-        .inputs = {x},
-        .backwardFn = [](Variable<T> const& gradOut) -> std::vector<Variable<T>> { return {neg(gradOut)}; },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Neg", {x}, std::move(outData),
+                            [](Variable<T> const& gradOut) -> std::vector<Variable<T>> { return {neg(gradOut)}; });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> abs(Variable<T> const& x) {
@@ -563,16 +634,16 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> abs(Variable<T> const& x) 
     if (!isGradEnabled() || !x.requiresGrad()) {
         return Variable<T>::constant(std::move(outData));
     }
-    Tensor<T> signMask = nnet::tensor::details::applyUnary(
-        x.data(), [](T v) { return (v > T{0}) ? T{1} : ((v < T{0}) ? T{-1} : T{0}); });
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Abs",
-        .inputs = {x},
-        .backwardFn = [signMask = std::move(signMask)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {mul(gradOut, Variable<T>::constant(signMask))};
-        },
+    Tensor<T> signMask = nnet::tensor::details::applyUnary(x.data(), [](T v) {
+        if (std::isnan(v)) {
+            return std::numeric_limits<T>::quiet_NaN();
+        }
+        return (v > T{0}) ? T{1} : ((v < T{0}) ? T{-1} : T{0});
     });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Abs", {x}, std::move(outData),
+                            [signMask = std::move(signMask)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {mul(gradOut, Variable<T>::constant(signMask))};
+                            });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> exp(Variable<T> const& x) {
@@ -581,28 +652,18 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> exp(Variable<T> const& x) 
         return Variable<T>::constant(std::move(outData));
     }
     Tensor<T> savedOut = outData;
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Exp",
-        .inputs = {x},
-        .backwardFn = [x, savedOut = std::move(savedOut)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+    return applyCustomOp<T>(
+        "Exp", {x}, std::move(outData),
+        [x, savedOut = std::move(savedOut)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
             const Variable<T> y = isGradEnabled() ? exp(x) : Variable<T>::constant(savedOut);
             return {mul(gradOut, y)};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+        });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> log(Variable<T> const& x) {
     Tensor<T> outData = nnet::log(x.data());
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Log",
-        .inputs = {x},
-        .backwardFn = [x](Variable<T> const& gradOut) -> std::vector<Variable<T>> { return {div(gradOut, x)}; },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Log", {x}, std::move(outData),
+                            [x](Variable<T> const& gradOut) -> std::vector<Variable<T>> { return {div(gradOut, x)}; });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> sqrt(Variable<T> const& x) {
@@ -611,58 +672,34 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> sqrt(Variable<T> const& x)
         return Variable<T>::constant(std::move(outData));
     }
     Tensor<T> savedOut = outData;
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Sqrt",
-        .inputs = {x},
-        .backwardFn = [x, savedOut = std::move(savedOut)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+    return applyCustomOp<T>(
+        "Sqrt", {x}, std::move(outData),
+        [x, savedOut = std::move(savedOut)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
             const Variable<T> y = isGradEnabled() ? sqrt(x) : Variable<T>::constant(savedOut);
             return {div(gradOut, mul(Variable<T>::scalar(T{2}), y))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+        });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> square(Variable<T> const& x) {
     Tensor<T> outData = nnet::square(x.data());
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Square",
-        .inputs = {x},
-        .backwardFn = [x](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {mul(gradOut, mul(Variable<T>::scalar(T{2}), x))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Square", {x}, std::move(outData),
+                            [x](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {mul(gradOut, mul(Variable<T>::scalar(T{2}), x))};
+                            });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> sin(Variable<T> const& x) {
     Tensor<T> outData = nnet::sin(x.data());
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Sin",
-        .inputs = {x},
-        .backwardFn = [x](Variable<T> const& gradOut) -> std::vector<Variable<T>> { return {mul(gradOut, cos(x))}; },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>(
+        "Sin", {x}, std::move(outData),
+        [x](Variable<T> const& gradOut) -> std::vector<Variable<T>> { return {mul(gradOut, cos(x))}; });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> cos(Variable<T> const& x) {
     Tensor<T> outData = nnet::cos(x.data());
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Cos",
-        .inputs = {x},
-        .backwardFn = [x](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {mul(gradOut, neg(sin(x)))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>(
+        "Cos", {x}, std::move(outData),
+        [x](Variable<T> const& gradOut) -> std::vector<Variable<T>> { return {mul(gradOut, neg(sin(x)))}; });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> tanh(Variable<T> const& x) {
@@ -671,15 +708,12 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> tanh(Variable<T> const& x)
         return Variable<T>::constant(std::move(outData));
     }
     Tensor<T> savedOut = outData;
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Tanh",
-        .inputs = {x},
-        .backwardFn = [x, savedOut = std::move(savedOut)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+    return applyCustomOp<T>(
+        "Tanh", {x}, std::move(outData),
+        [x, savedOut = std::move(savedOut)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
             const Variable<T> y = isGradEnabled() ? tanh(x) : Variable<T>::constant(savedOut);
             return {mul(gradOut, sub(Variable<T>::scalar(T{1}), square(y)))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+        });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> sigmoid(Variable<T> const& x) {
@@ -688,31 +722,21 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> sigmoid(Variable<T> const&
         return Variable<T>::constant(std::move(outData));
     }
     Tensor<T> savedOut = outData;
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Sigmoid",
-        .inputs = {x},
-        .backwardFn = [x, savedOut = std::move(savedOut)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+    return applyCustomOp<T>(
+        "Sigmoid", {x}, std::move(outData),
+        [x, savedOut = std::move(savedOut)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
             const Variable<T> y = isGradEnabled() ? sigmoid(x) : Variable<T>::constant(savedOut);
             return {mul(gradOut, mul(y, sub(Variable<T>::scalar(T{1}), y)))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+        });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> erf(Variable<T> const& x) {
     Tensor<T> outData = nnet::tensor::details::applyUnary(x.data(), [](T v) { return std::erf(v); });
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Erf",
-        .inputs = {x},
-        .backwardFn = [x](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            constexpr T twoOverSqrtPi = static_cast<T>(2.0) * std::numbers::inv_sqrtpi_v<T>;
-            return {mul(gradOut, mul(Variable<T>::scalar(twoOverSqrtPi), exp(neg(square(x)))))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Erf", {x}, std::move(outData),
+                            [x](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                constexpr T twoOverSqrtPi = static_cast<T>(2.0) * std::numbers::inv_sqrtpi_v<T>;
+                                return {mul(gradOut, mul(Variable<T>::scalar(twoOverSqrtPi), exp(neg(square(x)))))};
+                            });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> relu(Variable<T> const& x) {
@@ -720,44 +744,33 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> relu(Variable<T> const& x)
     if (!isGradEnabled() || !x.requiresGrad()) {
         return Variable<T>::constant(std::move(outData));
     }
-    Tensor<T> mask = nnet::tensor::details::applyUnary(x.data(), [](T v) { return (v > T{0}) ? T{1} : T{0}; });
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "ReLU",
-        .inputs = {x},
-        .backwardFn = [mask = std::move(mask)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {mul(gradOut, Variable<T>::constant(mask))};
-        },
+    Tensor<T> mask = nnet::tensor::details::applyUnary(x.data(), [](T v) {
+        if (std::isnan(v)) {
+            return std::numeric_limits<T>::quiet_NaN();
+        }
+        return (v > T{0}) ? T{1} : T{0};
     });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("ReLU", {x}, std::move(outData),
+                            [mask = std::move(mask)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {mul(gradOut, Variable<T>::constant(mask))};
+                            });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> silu(Variable<T> const& x) {
     Tensor<T> outData = nnet::silu(x.data());
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "SiLU",
-        .inputs = {x},
-        .backwardFn = [x](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+    return applyCustomOp<T>(
+        "SiLU", {x}, std::move(outData), [x](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
             const Variable<T> sig = sigmoid(x);
             const Variable<T> dSilu =
                 mul(sig, add(Variable<T>::scalar(T{1}), mul(x, sub(Variable<T>::scalar(T{1}), sig))));
             return {mul(gradOut, dSilu)};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+        });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> gelu(Variable<T> const& x) {
     Tensor<T> outData = nnet::gelu(x.data());
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "GELU",
-        .inputs = {x},
-        .backwardFn = [x](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+    return applyCustomOp<T>(
+        "GELU", {x}, std::move(outData), [x](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
             constexpr T invSqrt2 = T{1} / std::numbers::sqrt2_v<T>;
             constexpr T invSqrt2Pi = std::numbers::inv_sqrtpi_v<T> * invSqrt2;
             const Variable<T> cdf = mul(Variable<T>::scalar(static_cast<T>(0.5)),
@@ -765,9 +778,7 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> gelu(Variable<T> const& x)
             const Variable<T> pdf =
                 mul(Variable<T>::scalar(invSqrt2Pi), exp(mul(Variable<T>::scalar(static_cast<T>(-0.5)), square(x))));
             return {mul(gradOut, add(cdf, mul(x, pdf)))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+        });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> clamp(Variable<T> const& x, T minVal, T maxVal) {
@@ -775,16 +786,16 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> clamp(Variable<T> const& x
     if (!isGradEnabled() || !x.requiresGrad()) {
         return Variable<T>::constant(std::move(outData));
     }
-    Tensor<T> mask = nnet::tensor::details::applyUnary(
-        x.data(), [minVal, maxVal](T v) { return (v >= minVal && v <= maxVal) ? T{1} : T{0}; });
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Clamp",
-        .inputs = {x},
-        .backwardFn = [mask = std::move(mask)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {mul(gradOut, Variable<T>::constant(mask))};
-        },
+    Tensor<T> mask = nnet::tensor::details::applyUnary(x.data(), [minVal, maxVal](T v) {
+        if (std::isnan(v)) {
+            return std::numeric_limits<T>::quiet_NaN();
+        }
+        return (v >= minVal && v <= maxVal) ? T{1} : T{0};
     });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Clamp", {x}, std::move(outData),
+                            [mask = std::move(mask)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {mul(gradOut, Variable<T>::constant(mask))};
+                            });
 }
 
 // ============================================================================
@@ -794,18 +805,11 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> clamp(Variable<T> const& x
 template <FloatingScalar T>
 [[nodiscard]] Variable<T> reshape(Variable<T> const& x, std::span<std::size_t const> newShape) {
     Tensor<T> outData = x.data().reshape(newShape);
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const Shape origShape = x.shape();
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Reshape",
-        .inputs = {x},
-        .backwardFn = [origShape](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {reshape(gradOut, std::span<std::size_t const>(origShape))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Reshape", {x}, std::move(outData),
+                            [origShape](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {reshape(gradOut, std::span<std::size_t const>(origShape))};
+                            });
 }
 
 template <FloatingScalar T>
@@ -822,18 +826,11 @@ template <FloatingScalar T>
 template <FloatingScalar T>
 [[nodiscard]] Variable<T> view(Variable<T> const& x, std::span<std::size_t const> newShape) {
     Tensor<T> outData = x.data().view(newShape);
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const Shape origShape = x.shape();
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "View",
-        .inputs = {x},
-        .backwardFn = [origShape](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {reshape(gradOut, std::span<std::size_t const>(origShape))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("View", {x}, std::move(outData),
+                            [origShape](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {reshape(gradOut, std::span<std::size_t const>(origShape))};
+                            });
 }
 
 template <FloatingScalar T>
@@ -850,18 +847,11 @@ template <FloatingScalar T>
 template <FloatingScalar T>
 [[nodiscard]] Variable<T> flatten(Variable<T> const& x, std::ptrdiff_t startAxis = 0, std::ptrdiff_t endAxis = -1) {
     Tensor<T> outData = x.data().flatten(startAxis, endAxis);
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const Shape origShape = x.shape();
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Flatten",
-        .inputs = {x},
-        .backwardFn = [origShape](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {reshape(gradOut, std::span<std::size_t const>(origShape))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Flatten", {x}, std::move(outData),
+                            [origShape](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {reshape(gradOut, std::span<std::size_t const>(origShape))};
+                            });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> permute(Variable<T> const& x, std::span<std::size_t const> axes) {
@@ -873,14 +863,10 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> permute(Variable<T> const&
     for (std::size_t i = 0; i < axes.size(); ++i) {
         invAxes[axes[i]] = i;
     }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Permute",
-        .inputs = {x},
-        .backwardFn = [invAxes = std::move(invAxes)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {permute(gradOut, std::span<std::size_t const>(invAxes))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Permute", {x}, std::move(outData),
+                            [invAxes = std::move(invAxes)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {permute(gradOut, std::span<std::size_t const>(invAxes))};
+                            });
 }
 
 template <FloatingScalar T>
@@ -892,17 +878,10 @@ template <FloatingScalar T>
 template <FloatingScalar T>
 [[nodiscard]] Variable<T> transpose(Variable<T> const& x, std::ptrdiff_t axis0, std::ptrdiff_t axis1) {
     Tensor<T> outData = x.data().transpose(axis0, axis1);
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Transpose",
-        .inputs = {x},
-        .backwardFn = [axis0, axis1](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {transpose(gradOut, axis0, axis1)};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Transpose", {x}, std::move(outData),
+                            [axis0, axis1](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {transpose(gradOut, axis0, axis1)};
+                            });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> matrixTranspose(Variable<T> const& x) {
@@ -914,66 +893,38 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> matrixTranspose(Variable<T
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> squeeze(Variable<T> const& x) {
     Tensor<T> outData = x.data().squeeze();
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const Shape origShape = x.shape();
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "SqueezeAll",
-        .inputs = {x},
-        .backwardFn = [origShape](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {reshape(gradOut, std::span<std::size_t const>(origShape))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("SqueezeAll", {x}, std::move(outData),
+                            [origShape](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {reshape(gradOut, std::span<std::size_t const>(origShape))};
+                            });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> squeeze(Variable<T> const& x, std::ptrdiff_t axis) {
     Tensor<T> outData = x.data().squeeze(axis);
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const std::size_t normAx = nnet::tensor::details::normalizeAxis(axis, x.rank());
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Squeeze",
-        .inputs = {x},
-        .backwardFn = [normAx](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {unsqueeze(gradOut, static_cast<std::ptrdiff_t>(normAx))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Squeeze", {x}, std::move(outData),
+                            [normAx](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {unsqueeze(gradOut, static_cast<std::ptrdiff_t>(normAx))};
+                            });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> unsqueeze(Variable<T> const& x, std::ptrdiff_t axis) {
     Tensor<T> outData = x.data().unsqueeze(axis);
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const std::size_t normAx = nnet::tensor::details::normalizeInsertAxis(axis, x.rank());
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Unsqueeze",
-        .inputs = {x},
-        .backwardFn = [normAx](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {squeeze(gradOut, static_cast<std::ptrdiff_t>(normAx))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Unsqueeze", {x}, std::move(outData),
+                            [normAx](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {squeeze(gradOut, static_cast<std::ptrdiff_t>(normAx))};
+                            });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> broadcastTo(Variable<T> const& x, Shape const& targetShape) {
     Tensor<T> outData = x.data().broadcastTo(targetShape);
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const Shape origShape = x.shape();
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "BroadcastTo",
-        .inputs = {x},
-        .backwardFn = [origShape](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {reduceToShape(gradOut, origShape)};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("BroadcastTo", {x}, std::move(outData),
+                            [origShape](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {reduceToShape(gradOut, origShape)};
+                            });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> slice(Variable<T> const& x, std::span<Slice const> slices) {
@@ -983,13 +934,11 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> slice(Variable<T> const& x
     }
     const Shape origShape = x.shape();
     std::vector<Slice> savedSlices(slices.begin(), slices.end());
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Slice",
-        .inputs = {x},
-        .backwardFn = [origShape, savedSlices = std::move(savedSlices)](Variable<T> const& gradOut)
-            -> std::vector<Variable<T>> { return {details::sliceScatter(gradOut, origShape, savedSlices)}; },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>(
+        "Slice", {x}, std::move(outData),
+        [origShape, savedSlices = std::move(savedSlices)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+            return {details::sliceScatter(gradOut, origShape, savedSlices)};
+        });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> slice(Variable<T> const& x, std::initializer_list<Slice> slices) {
@@ -1000,18 +949,11 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> slice(Variable<T> const& x
 template <FloatingScalar T>
 [[nodiscard]] Variable<T> select(Variable<T> const& x, std::ptrdiff_t axis, std::ptrdiff_t index) {
     Tensor<T> outData = x.data().select(axis, index);
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const Shape origShape = x.shape();
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Select",
-        .inputs = {x},
-        .backwardFn = [origShape, axis, index](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {details::selectScatter(gradOut, origShape, axis, index)};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Select", {x}, std::move(outData),
+                            [origShape, axis, index](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {details::selectScatter(gradOut, origShape, axis, index)};
+                            });
 }
 
 template <FloatingScalar T>
@@ -1034,27 +976,32 @@ template <FloatingScalar T>
     const std::size_t normAx = nnet::tensor::details::normalizeAxis(axis, vars.front().rank());
     std::vector<Variable<T>> inputs(vars.begin(), vars.end());
     std::vector<std::size_t> sizes;
+    std::vector<bool> reqFlags;
     sizes.reserve(vars.size());
+    reqFlags.reserve(vars.size());
     for (auto const& v : vars) {
         sizes.push_back(v.shape()[normAx]);
+        reqFlags.push_back(v.requiresGrad());
     }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Concat",
-        .inputs = std::move(inputs),
-        .backwardFn = [normAx, sizes = std::move(sizes)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            std::vector<Variable<T>> grads;
-            grads.reserve(sizes.size());
-            std::ptrdiff_t pos = 0;
-            for (std::size_t len : sizes) {
-                std::vector<Slice> sl(normAx + 1);
-                sl[normAx] = Slice{pos, pos + static_cast<std::ptrdiff_t>(len), 1};
-                grads.push_back(slice(gradOut, std::span<Slice const>(sl)));
-                pos += static_cast<std::ptrdiff_t>(len);
-            }
-            return grads;
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Concat", std::move(inputs), std::move(outData),
+                            [normAx, sizes = std::move(sizes),
+                             reqFlags = std::move(reqFlags)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                std::vector<Variable<T>> grads;
+                                grads.reserve(sizes.size());
+                                std::ptrdiff_t pos = 0;
+                                for (std::size_t i = 0; i < sizes.size(); ++i) {
+                                    const std::size_t len = sizes[i];
+                                    if (reqFlags[i]) {
+                                        std::vector<Slice> sl(normAx + 1);
+                                        sl[normAx] = Slice{pos, pos + static_cast<std::ptrdiff_t>(len), 1};
+                                        grads.push_back(slice(gradOut, std::span<Slice const>(sl)));
+                                    } else {
+                                        grads.emplace_back();
+                                    }
+                                    pos += static_cast<std::ptrdiff_t>(len);
+                                }
+                                return grads;
+                            });
 }
 
 template <FloatingScalar T>
@@ -1103,42 +1050,30 @@ template <FloatingScalar T>
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> sum(Variable<T> const& x) {
     Tensor<T> outData = nnet::sum(x.data());
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const Shape origShape = x.shape();
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "SumAll",
-        .inputs = {x},
-        .backwardFn = [origShape](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {broadcastTo(gradOut, origShape)};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("SumAll", {x}, std::move(outData),
+                            [origShape](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {broadcastTo(gradOut, origShape)};
+                            });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> sum(Variable<T> const& x, std::ptrdiff_t axis, bool keepdim) {
     Tensor<T> outData = nnet::sum(x.data(), axis, keepdim);
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const Shape origShape = x.shape();
     const std::size_t normAx = nnet::tensor::details::normalizeAxis(axis, x.rank());
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "SumAxis",
-        .inputs = {x},
-        .backwardFn = [origShape, normAx, keepdim](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            Variable<T> g = keepdim ? gradOut : unsqueeze(gradOut, static_cast<std::ptrdiff_t>(normAx));
-            return {broadcastTo(g, origShape)};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("SumAxis", {x}, std::move(outData),
+                            [origShape, normAx, keepdim](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                Variable<T> g =
+                                    keepdim ? gradOut : unsqueeze(gradOut, static_cast<std::ptrdiff_t>(normAx));
+                                return {broadcastTo(g, origShape)};
+                            });
 }
 
 template <FloatingScalar T>
 [[nodiscard]] Variable<T> sum(Variable<T> const& x, std::span<std::ptrdiff_t const> axes, bool keepdim) {
+    (void)x.data();
     if (axes.empty()) {
-        return x;
+        return isGradEnabled() ? x : x.detach();
     }
     std::vector<std::size_t> normAxes;
     normAxes.reserve(axes.size());
@@ -1183,8 +1118,9 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> mean(Variable<T> const& x,
 
 template <FloatingScalar T>
 [[nodiscard]] Variable<T> mean(Variable<T> const& x, std::span<std::ptrdiff_t const> axes, bool keepdim = false) {
+    (void)x.data();
     if (axes.empty()) {
-        return x;
+        return isGradEnabled() ? x : x.detach();
     }
     Shape reducedDims;
     reducedDims.reserve(axes.size());
@@ -1211,111 +1147,32 @@ template <FloatingScalar T>
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> max(Variable<T> const& x) {
-    Tensor<T> outData = nnet::max(x.data());
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    const T maxVal = outData.item();
-    Tensor<T> mask = nnet::tensor::details::applyUnary(x.data(), [maxVal](T v) { return (v == maxVal) ? T{1} : T{0}; });
-    const T tieCount = nnet::sum(mask).item();
-    if (tieCount > T{0}) {
-        mask = nnet::div(mask, Tensor<T>::scalar(tieCount));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "MaxAll",
-        .inputs = {x},
-        .backwardFn = [mask = std::move(mask)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {mul(broadcastTo(gradOut, mask.shape()), Variable<T>::constant(mask))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return details::extremumAll<T, true>(x);
 }
 
 template <FloatingScalar T>
 [[nodiscard]] Variable<T> max(Variable<T> const& x, std::ptrdiff_t axis, bool keepdim = false) {
-    const std::size_t normAx = nnet::tensor::details::normalizeAxis(axis, x.rank());
-    Tensor<T> outData = nnet::max(x.data(), axis, keepdim);
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    const Tensor<T> maxKeep = keepdim ? outData : outData.unsqueeze(static_cast<std::ptrdiff_t>(normAx));
-    Tensor<T> mask =
-        nnet::tensor::details::applyBinary(x.data(), maxKeep, [](T v, T m) { return (v == m) ? T{1} : T{0}; });
-    const Tensor<T> tieCounts = nnet::sum(mask, static_cast<std::ptrdiff_t>(normAx), /*keepdim=*/true);
-    mask = nnet::tensor::details::applyBinary(mask, tieCounts, [](T m, T c) { return (c > T{0}) ? (m / c) : T{0}; });
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "MaxAxis",
-        .inputs = {x},
-        .backwardFn = [mask = std::move(mask), normAx,
-                       keepdim](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            Variable<T> g = keepdim ? gradOut : unsqueeze(gradOut, static_cast<std::ptrdiff_t>(normAx));
-            return {mul(broadcastTo(g, mask.shape()), Variable<T>::constant(mask))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return details::extremumAxis<T, true>(x, axis, keepdim);
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> min(Variable<T> const& x) {
-    Tensor<T> outData = nnet::min(x.data());
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    const T minVal = outData.item();
-    Tensor<T> mask = nnet::tensor::details::applyUnary(x.data(), [minVal](T v) { return (v == minVal) ? T{1} : T{0}; });
-    const T tieCount = nnet::sum(mask).item();
-    if (tieCount > T{0}) {
-        mask = nnet::div(mask, Tensor<T>::scalar(tieCount));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "MinAll",
-        .inputs = {x},
-        .backwardFn = [mask = std::move(mask)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {mul(broadcastTo(gradOut, mask.shape()), Variable<T>::constant(mask))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return details::extremumAll<T, false>(x);
 }
 
 template <FloatingScalar T>
 [[nodiscard]] Variable<T> min(Variable<T> const& x, std::ptrdiff_t axis, bool keepdim = false) {
-    const std::size_t normAx = nnet::tensor::details::normalizeAxis(axis, x.rank());
-    Tensor<T> outData = nnet::min(x.data(), axis, keepdim);
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    const Tensor<T> minKeep = keepdim ? outData : outData.unsqueeze(static_cast<std::ptrdiff_t>(normAx));
-    Tensor<T> mask =
-        nnet::tensor::details::applyBinary(x.data(), minKeep, [](T v, T m) { return (v == m) ? T{1} : T{0}; });
-    const Tensor<T> tieCounts = nnet::sum(mask, static_cast<std::ptrdiff_t>(normAx), /*keepdim=*/true);
-    mask = nnet::tensor::details::applyBinary(mask, tieCounts, [](T m, T c) { return (c > T{0}) ? (m / c) : T{0}; });
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "MinAxis",
-        .inputs = {x},
-        .backwardFn = [mask = std::move(mask), normAx,
-                       keepdim](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            Variable<T> g = keepdim ? gradOut : unsqueeze(gradOut, static_cast<std::ptrdiff_t>(normAx));
-            return {mul(broadcastTo(g, mask.shape()), Variable<T>::constant(mask))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return details::extremumAxis<T, false>(x, axis, keepdim);
 }
 
 template <FloatingScalar T, std::same_as<bool> BoolType = bool>
 [[nodiscard]] Variable<T> var(Variable<T> const& x, BoolType unbiased = false) {
     Tensor<T> outData = nnet::var(x.data(), unbiased);
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const T denom = static_cast<T>(unbiased ? (x.numel() - 1) : x.numel());
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "VarAll",
-        .inputs = {x},
-        .backwardFn = [x, denom](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+    return applyCustomOp<T>(
+        "VarAll", {x}, std::move(outData), [x, denom](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
             const Variable<T> centered = sub(x, mean(x));
             return {mul(mul(broadcastTo(gradOut, x.shape()), Variable<T>::scalar(T{2} / denom)), centered)};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+        });
 }
 
 template <FloatingScalar T, std::integral AxisInt>
@@ -1324,21 +1181,15 @@ template <FloatingScalar T, std::integral AxisInt>
     const auto sAxis = static_cast<std::ptrdiff_t>(axis);
     const std::size_t normAx = nnet::tensor::details::normalizeAxis(sAxis, x.rank());
     Tensor<T> outData = nnet::var(x.data(), sAxis, unbiased, keepdim);
-    if (!isGradEnabled() || !x.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const std::size_t len = x.shape()[normAx];
     const T denom = static_cast<T>(unbiased ? (len - 1) : len);
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "VarAxis",
-        .inputs = {x},
-        .backwardFn = [x, normAx, denom, keepdim](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+    return applyCustomOp<T>(
+        "VarAxis", {x}, std::move(outData),
+        [x, normAx, denom, keepdim](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
             const Variable<T> g = keepdim ? gradOut : unsqueeze(gradOut, static_cast<std::ptrdiff_t>(normAx));
             const Variable<T> centered = sub(x, mean(x, static_cast<std::ptrdiff_t>(normAx), /*keepdim=*/true));
             return {mul(mul(broadcastTo(g, x.shape()), Variable<T>::scalar(T{2} / denom)), centered)};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+        });
 }
 
 template <FloatingScalar T, std::same_as<bool> BoolType = bool>
@@ -1363,18 +1214,14 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> softmax(Variable<T> const&
         return Variable<T>::constant(std::move(outData));
     }
     Tensor<T> savedOut = outData;
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Softmax",
-        .inputs = {x},
-        .backwardFn = [x, normAx,
-                       savedOut = std::move(savedOut)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+    return applyCustomOp<T>(
+        "Softmax", {x}, std::move(outData),
+        [x, normAx, savedOut = std::move(savedOut)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
             const Variable<T> y =
                 isGradEnabled() ? softmax(x, static_cast<std::ptrdiff_t>(normAx)) : Variable<T>::constant(savedOut);
             const Variable<T> dot = sum(mul(gradOut, y), static_cast<std::ptrdiff_t>(normAx), /*keepdim=*/true);
             return {mul(y, sub(gradOut, dot))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+        });
 }
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> logSoftmax(Variable<T> const& x, std::ptrdiff_t axis) {
@@ -1384,18 +1231,14 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> logSoftmax(Variable<T> con
         return Variable<T>::constant(std::move(outData));
     }
     Tensor<T> savedProbs = nnet::exp(outData);
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "LogSoftmax",
-        .inputs = {x},
-        .backwardFn = [x, normAx,
-                       savedProbs = std::move(savedProbs)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+    return applyCustomOp<T>(
+        "LogSoftmax", {x}, std::move(outData),
+        [x, normAx, savedProbs = std::move(savedProbs)](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
             const Variable<T> probs =
                 isGradEnabled() ? softmax(x, static_cast<std::ptrdiff_t>(normAx)) : Variable<T>::constant(savedProbs);
             const Variable<T> sumGrad = sum(gradOut, static_cast<std::ptrdiff_t>(normAx), /*keepdim=*/true);
             return {sub(gradOut, mul(probs, sumGrad))};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+        });
 }
 
 // ============================================================================
@@ -1410,19 +1253,13 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> matmul(Variable<T> const& 
     // 1D @ 1D dot product -> 0-D scalar.
     if (a.rank() == 1 && b.rank() == 1) {
         Tensor<T> outData = nnet::matmul(a.data(), b.data());
-        if (!isGradEnabled() || (!a.requiresGrad() && !b.requiresGrad())) {
-            return Variable<T>::constant(std::move(outData));
-        }
         const bool aReq = a.requiresGrad();
         const bool bReq = b.requiresGrad();
-        auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-            .name = "MatmulDot",
-            .inputs = {a, b},
-            .backwardFn = [a, b, aReq, bReq](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-                return {aReq ? mul(gradOut, b) : Variable<T>{}, bReq ? mul(gradOut, a) : Variable<T>{}};
-            },
-        });
-        return Variable<T>::makeNode(std::move(outData), std::move(fn));
+        return applyCustomOp<T>("MatmulDot", {a, b}, std::move(outData),
+                                [a, b, aReq, bReq](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                    return {aReq ? mul(gradOut, b) : Variable<T>{},
+                                            bReq ? mul(gradOut, a) : Variable<T>{}};
+                                });
     }
 
     // Handle 1D promotion cleanly via differentiable unsqueeze/squeeze so general batched VJP applies uniformly.
@@ -1435,29 +1272,22 @@ template <FloatingScalar T> [[nodiscard]] Variable<T> matmul(Variable<T> const& 
 
     // General >= 2D batched matmul with broadcast batch dims.
     Tensor<T> outData = nnet::matmul(a.data(), b.data());
-    if (!isGradEnabled() || (!a.requiresGrad() && !b.requiresGrad())) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const Shape aShape = a.shape();
     const Shape bShape = b.shape();
     const bool aReq = a.requiresGrad();
     const bool bReq = b.requiresGrad();
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Matmul",
-        .inputs = {a, b},
-        .backwardFn = [a, b, aShape, bShape, aReq, bReq](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            Variable<T> gradA;
-            Variable<T> gradB;
-            if (aReq) {
-                gradA = reduceToShape(matmul(gradOut, matrixTranspose(b)), aShape);
-            }
-            if (bReq) {
-                gradB = reduceToShape(matmul(matrixTranspose(a), gradOut), bShape);
-            }
-            return {std::move(gradA), std::move(gradB)};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Matmul", {a, b}, std::move(outData),
+                            [a, b, aShape, bShape, aReq, bReq](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                Variable<T> gradA;
+                                Variable<T> gradB;
+                                if (aReq) {
+                                    gradA = reduceToShape(matmul(gradOut, matrixTranspose(b)), aShape);
+                                }
+                                if (bReq) {
+                                    gradB = reduceToShape(matmul(matrixTranspose(a), gradOut), bShape);
+                                }
+                                return {std::move(gradA), std::move(gradB)};
+                            });
 }
 
 // ============================================================================
@@ -1517,36 +1347,21 @@ template <FloatingScalar T, typename... Rest>
 
 template <FloatingScalar T> [[nodiscard]] Variable<T> im2col(Variable<T> const& input, Conv2DParams const& params) {
     Tensor<T> outData = nnet::im2col(input.data(), params);
-    if (!isGradEnabled() || !input.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
     const std::size_t inH = input.shape()[2];
     const std::size_t inW = input.shape()[3];
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Im2Col",
-        .inputs = {input},
-        .backwardFn = [inH, inW, params](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {col2im(gradOut, inH, inW, params)};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>("Im2Col", {input}, std::move(outData),
+                            [inH, inW, params](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
+                                return {col2im(gradOut, inH, inW, params)};
+                            });
 }
 
 template <FloatingScalar T>
 [[nodiscard]] Variable<T> col2im(Variable<T> const& cols, std::size_t inH, std::size_t inW,
                                  Conv2DParams const& params) {
     Tensor<T> outData = nnet::col2im(cols.data(), inH, inW, params);
-    if (!isGradEnabled() || !cols.requiresGrad()) {
-        return Variable<T>::constant(std::move(outData));
-    }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "Col2Im",
-        .inputs = {cols},
-        .backwardFn = [params](Variable<T> const& gradOut) -> std::vector<Variable<T>> {
-            return {im2col(gradOut, params)};
-        },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    return applyCustomOp<T>(
+        "Col2Im", {cols}, std::move(outData),
+        [params](Variable<T> const& gradOut) -> std::vector<Variable<T>> { return {im2col(gradOut, params)}; });
 }
 
 } // namespace nnet::autograd

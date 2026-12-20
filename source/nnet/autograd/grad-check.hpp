@@ -61,6 +61,11 @@ template <FloatingScalar T, typename Fn>
         !std::isfinite(cfg.atol) || cfg.atol < 0.0) {
         throw std::invalid_argument("gradCheck requires positive finite eps and non-negative finite tolerances");
     }
+    const auto epsT = static_cast<T>(cfg.eps);
+    if (!std::isfinite(epsT) || epsT <= T{0}) {
+        throw std::invalid_argument("gradCheck eps underflowed to zero or is non-finite for scalar type");
+    }
+    const double twoEps = 2.0 * static_cast<double>(epsT);
 
     // Clone leaves so gradCheck never mutates caller's Variables or existing .grad() buffers.
     std::vector<Variable<T>> leafInputs;
@@ -69,32 +74,36 @@ template <FloatingScalar T, typename Fn>
         leafInputs.push_back(inp.cloneLeaf(inp.requiresGrad()));
     }
 
-    const Variable<T> out = fn(leafInputs);
-    if (!out.defined()) {
-        throw std::invalid_argument("gradCheck objective returned an undefined Variable");
+    bool scalarOut = false;
+    Tensor<T> weights;
+    std::vector<Variable<T>> analyticGrads;
+    {
+        // Always enable grad for the analytic pass so gradCheck works even inside a NoGradGuard scope.
+        EnableGradGuard enableAnalytic;
+        const Variable<T> out = fn(leafInputs);
+        if (!out.defined()) {
+            throw std::invalid_argument("gradCheck objective returned an undefined Variable");
+        }
+        scalarOut = (out.numel() == 1);
+        weights = scalarOut ? Tensor<T>::ones(out.shape()) : details::deterministicCheckWeights<T>(out.shape());
+        const Variable<T> obj =
+            scalarOut ? ((out.rank() == 0) ? out : sum(out)) : sum(mul(out, Variable<T>::constant(weights)));
+        analyticGrads = grad(obj, leafInputs, {}, /*createGraph=*/false, /*allowUnused=*/true);
     }
-
-    const bool scalarOut = (out.numel() == 1);
-    const Tensor<T> weights =
-        scalarOut ? Tensor<T>::ones(out.shape()) : details::deterministicCheckWeights<T>(out.shape());
 
     auto scalarObjective = [&](std::vector<Variable<T>> const& vars) -> Variable<T> {
         const Variable<T> y = fn(vars);
+        if (!y.defined()) {
+            throw std::invalid_argument("gradCheck objective returned an undefined Variable");
+        }
         if (scalarOut) {
             return (y.rank() == 0) ? y : sum(y);
         }
         return sum(mul(y, Variable<T>::constant(weights)));
     };
 
-    const Variable<T> obj =
-        scalarOut ? ((out.rank() == 0) ? out : sum(out)) : sum(mul(out, Variable<T>::constant(weights)));
-    const auto analyticGrads = grad(obj, leafInputs, {}, /*createGraph=*/false, /*allowUnused=*/true);
-
     GradCheckResult result;
     result.passed = true;
-
-    const auto epsT = static_cast<T>(cfg.eps);
-    const double twoEps = 2.0 * static_cast<double>(epsT);
 
     NoGradGuard noGrad;
     for (std::size_t inpIdx = 0; inpIdx < leafInputs.size(); ++inpIdx) {
@@ -190,6 +199,9 @@ template <FloatingScalar T, typename Fn>
         }
 
         const Variable<T> y = fn(innerVars);
+        if (!y.defined()) {
+            throw std::invalid_argument("gradGradCheck objective returned an undefined Variable");
+        }
         const Variable<T> obj =
             (y.numel() == 1) ? ((y.rank() == 0) ? y : sum(y))
                              : sum(mul(y, Variable<T>::constant(details::deterministicCheckWeights<T>(y.shape()))));

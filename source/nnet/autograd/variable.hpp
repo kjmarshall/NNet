@@ -6,6 +6,7 @@
 
 #include <array>
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <initializer_list>
 #include <memory>
@@ -13,6 +14,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
@@ -53,7 +55,7 @@ class GradModeGuard {
 /**
  * Disables autograd graph recording for the current scope (zero-overhead inference & optimizer updates).
  */
-class NoGradGuard : public GradModeGuard {
+class NoGradGuard final : public GradModeGuard {
   public:
     NoGradGuard() noexcept : GradModeGuard(false) {}
 };
@@ -61,7 +63,7 @@ class NoGradGuard : public GradModeGuard {
 /**
  * Explicitly enables autograd graph recording inside a NoGradGuard scope (e.g., higher-order backward).
  */
-class EnableGradGuard : public GradModeGuard {
+class EnableGradGuard final : public GradModeGuard {
   public:
     EnableGradGuard() noexcept : GradModeGuard(true) {}
 };
@@ -70,14 +72,15 @@ template <FloatingScalar NumericType = double> class Variable;
 
 /**
  * Backward node in the dynamic computation DAG.
- * Stores parent input handles (strictly child -> parent edges; never holds a reference to its own output)
- * and a local vector-Jacobian product (VJP) closure.
+ * Stores parent input handles (strictly child -> parent edges; never holds a reference to its own output),
+ * input version snapshots for in-place mutation detection, and a local vector-Jacobian product (VJP) closure.
  */
 template <FloatingScalar NumericType> struct GradFn {
     using BackwardFn = std::function<std::vector<Variable<NumericType>>(Variable<NumericType> const&)>;
 
     std::string name;
     std::vector<Variable<NumericType>> inputs;
+    std::vector<std::uint64_t> inputVersions;
     BackwardFn backwardFn;
 };
 
@@ -86,13 +89,25 @@ template <FloatingScalar NumericType> struct VariableImpl {
     std::optional<Tensor<NumericType>> grad;
     bool requiresGrad{false};
     std::shared_ptr<GradFn<NumericType>> gradFn;
+    std::uint64_t version{0};
 };
 
 namespace details {
 
+template <FloatingScalar T> [[nodiscard]] std::vector<VariableImpl<T>*> buildTopologicalOrder(Variable<T> const& root);
+
+template <FloatingScalar T>
+[[nodiscard]] std::pair<std::vector<VariableImpl<T>*>, std::unordered_map<VariableImpl<T> const*, Variable<T>>>
+runReversePass(Variable<T> const& output, Variable<T> const& gradOutput, bool createGraph);
+
 template <FloatingScalar T> [[nodiscard]] Variable<T> addVarsInternal(Variable<T> const& a, Variable<T> const& b);
 
 } // namespace details
+
+template <FloatingScalar T>
+[[nodiscard]] std::vector<Variable<T>> grad(Variable<T> const& output, std::span<Variable<T> const> inputs,
+                                            Variable<T> const& gradOutput = {}, bool createGraph = false,
+                                            bool allowUnused = false);
 
 /**
  * Differentiable handle wrapping a row-major Tensor<T> and optional computation-graph node metadata.
@@ -117,6 +132,7 @@ template <FloatingScalar NumericType> class Variable {
               .grad = std::nullopt,
               .requiresGrad = requiresGrad,
               .gradFn = nullptr,
+              .version = 0U,
           })) {}
 
     // --- Factories ---
@@ -145,12 +161,28 @@ template <FloatingScalar NumericType> class Variable {
 
     /// Internal/custom-op factory attaching a GradFn node to a forward output tensor.
     [[nodiscard]] static Variable makeNode(TensorType data, std::shared_ptr<GradFnType> gradFn) {
+        if (gradFn != nullptr) {
+            if (!gradFn->backwardFn) {
+                throw std::invalid_argument("Variable::makeNode requires a non-empty backwardFn in GradFn '" +
+                                            gradFn->name + "'");
+            }
+            if (gradFn->inputVersions.empty() && !gradFn->inputs.empty()) {
+                gradFn->inputVersions.reserve(gradFn->inputs.size());
+                for (auto const& inp : gradFn->inputs) {
+                    gradFn->inputVersions.push_back(inp.defined() ? inp.version() : 0U);
+                }
+            } else if (gradFn->inputVersions.size() != gradFn->inputs.size()) {
+                throw std::invalid_argument("Variable::makeNode inputVersions size mismatch in GradFn '" +
+                                            gradFn->name + "'");
+            }
+        }
         const bool hasGradFn = (gradFn != nullptr);
         return Variable(std::make_shared<ImplType>(ImplType{
             .data = std::move(data),
             .grad = std::nullopt,
             .requiresGrad = hasGradFn,
             .gradFn = std::move(gradFn),
+            .version = 0U,
         }));
     }
 
@@ -164,13 +196,26 @@ template <FloatingScalar NumericType> class Variable {
         return mImpl->data;
     }
 
-    /// Mutable access to underlying tensor data (only safe inside NoGradGuard / optimizer updates).
+    /**
+     * Mutable access to underlying tensor data (for leaf optimizer updates under NoGradGuard or constant buffers).
+     * Performs copy-on-write if storage is shared (e.g., via detach() or saved backward snapshots) and increments
+     * the node's version counter so any stale active computation graph detects the mutation at backward time.
+     */
     [[nodiscard]] TensorType& mutableData() {
         requireDefined();
-        if (mImpl->requiresGrad && isGradEnabled()) {
-            throw std::logic_error("Cannot mutate a requiresGrad Variable in-place while grad is enabled; "
-                                   "wrap optimizer updates in NoGradGuard");
+        if (mImpl->requiresGrad) {
+            if (!isLeaf()) {
+                throw std::logic_error("Cannot mutate a non-leaf requiresGrad Variable in-place");
+            }
+            if (isGradEnabled()) {
+                throw std::logic_error("Cannot mutate a requiresGrad Variable in-place while grad is enabled; "
+                                       "wrap optimizer updates in NoGradGuard");
+            }
         }
+        if (mImpl->data.constStorage().use_count() > 1) {
+            mImpl->data = mImpl->data.clone();
+        }
+        ++mImpl->version;
         return mImpl->data;
     }
 
@@ -183,6 +228,11 @@ template <FloatingScalar NumericType> class Variable {
 
     [[nodiscard]] bool requiresGrad() const noexcept { return mImpl != nullptr && mImpl->requiresGrad; }
     [[nodiscard]] bool isLeaf() const noexcept { return mImpl != nullptr && mImpl->gradFn == nullptr; }
+    [[nodiscard]] std::uint64_t version() const {
+        requireDefined();
+        return mImpl->version;
+    }
+    [[nodiscard]] void const* nodeId() const noexcept { return mImpl.get(); }
     [[nodiscard]] std::shared_ptr<GradFnType> const& gradFn() const {
         requireDefined();
         return mImpl->gradFn;
@@ -208,7 +258,7 @@ template <FloatingScalar NumericType> class Variable {
         mImpl->grad.reset();
     }
 
-    /// Returns a detached leaf Variable sharing data with requiresGrad = false and no graph history.
+    /// Returns a detached leaf Variable sharing storage with requiresGrad = false and no graph history.
     [[nodiscard]] Variable detach() const {
         requireDefined();
         return Variable(mImpl->data, /*requiresGrad=*/false);
@@ -220,18 +270,31 @@ template <FloatingScalar NumericType> class Variable {
         return Variable(mImpl->data.clone(), reqGrad);
     }
 
-    [[nodiscard]] std::shared_ptr<ImplType> const& impl() const noexcept { return mImpl; }
-
-    /// Runs reverse-mode autodiff from this Variable and accumulates gradients into all reachable leaf Variables.
-    void backward(Variable const& gradOutput = {}, bool createGraph = false) const;
+    /**
+     * Runs first-order reverse-mode autodiff from this Variable and accumulates Tensor gradients into
+     * all reachable leaf Variables. For higher-order differentiation (createGraph = true), use
+     * functional `autograd::grad(...)`.
+     */
+    void backward(Variable const& gradOutput = {}) const;
 
     /// Convenience overload accepting a raw Tensor<T> upstream sensitivity.
-    void backward(TensorType const& gradOutput, bool createGraph = false) const {
-        backward(Variable::constant(gradOutput), createGraph);
-    }
+    void backward(TensorType const& gradOutput) const { backward(Variable::constant(gradOutput)); }
 
   private:
+    template <FloatingScalar T>
+    friend std::vector<VariableImpl<T>*> details::buildTopologicalOrder(Variable<T> const& root);
+
+    template <FloatingScalar T>
+    friend std::pair<std::vector<VariableImpl<T>*>, std::unordered_map<VariableImpl<T> const*, Variable<T>>>
+    details::runReversePass(Variable<T> const& output, Variable<T> const& gradOutput, bool createGraph);
+
+    template <FloatingScalar T>
+    friend std::vector<Variable<T>> grad(Variable<T> const& output, std::span<Variable<T> const> inputs,
+                                         Variable<T> const& gradOutput, bool createGraph, bool allowUnused);
+
     explicit Variable(std::shared_ptr<ImplType> impl) : mImpl(std::move(impl)) {}
+
+    [[nodiscard]] std::shared_ptr<ImplType> const& impl() const noexcept { return mImpl; }
 
     void requireDefined() const {
         if (!mImpl) {
@@ -242,7 +305,64 @@ template <FloatingScalar NumericType> class Variable {
     std::shared_ptr<ImplType> mImpl;
 };
 
+/**
+ * Registers a differentiable operation with a user-supplied VJP closure onto the autograd DAG.
+ *
+ * `vjpFn` receives the upstream sensitivity `Variable<T> const& gradOut` (matching `forwardOutput.shape()`)
+ * and must return a `std::vector<Variable<T>>` with one gradient per entry in `inputs`
+ * (an undefined `Variable<T>{}` may be returned for inputs with `!requiresGrad()`).
+ *
+ * When `isGradEnabled()` is false or no input requires gradients, returns a constant Variable with
+ * zero graph allocation overhead.
+ */
+template <FloatingScalar T, typename VjpFn>
+[[nodiscard]] Variable<T> applyCustomOp(std::string name, std::vector<Variable<T>> inputs, Tensor<T> forwardOutput,
+                                        VjpFn&& vjpFn) {
+    using DecayedVjp = std::remove_cvref_t<VjpFn>;
+    if constexpr (std::is_same_v<DecayedVjp, typename GradFn<T>::BackwardFn> || std::is_pointer_v<DecayedVjp>) {
+        if (!vjpFn) {
+            throw std::invalid_argument("applyCustomOp '" + name + "' requires a non-empty VJP callable");
+        }
+    }
+    bool anyReqGrad = false;
+    for (auto const& inp : inputs) {
+        if (!inp.defined()) {
+            throw std::invalid_argument("applyCustomOp '" + name + "' received an undefined input Variable");
+        }
+        anyReqGrad = anyReqGrad || inp.requiresGrad();
+    }
+    if (!isGradEnabled() || !anyReqGrad) {
+        return Variable<T>::constant(std::move(forwardOutput));
+    }
+    std::vector<std::uint64_t> versions;
+    versions.reserve(inputs.size());
+    for (auto const& inp : inputs) {
+        versions.push_back(inp.version());
+    }
+    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
+        .name = std::move(name),
+        .inputs = std::move(inputs),
+        .inputVersions = std::move(versions),
+        .backwardFn = std::forward<VjpFn>(vjpFn),
+    });
+    return Variable<T>::makeNode(std::move(forwardOutput), std::move(fn));
+}
+
 namespace details {
+
+template <FloatingScalar T> void validateGradOutput(Variable<T> const& output, Variable<T> const& gradOutput) {
+    if (!output.defined()) {
+        throw std::invalid_argument("autograd reverse pass requires a defined output Variable");
+    }
+    if (!gradOutput.defined()) {
+        if (output.numel() != 1) {
+            throw std::invalid_argument("Implicit gradient creation requires a 0-D or single-element scalar output; "
+                                        "pass an explicit gradOutput matching output shape");
+        }
+    } else if (gradOutput.shape() != output.shape()) {
+        throw std::invalid_argument("gradOutput shape does not match output shape");
+    }
+}
 
 /// Iterative post-order topological sort (safe on arbitrarily deep DAGs without call-stack overflow).
 template <FloatingScalar T> [[nodiscard]] std::vector<VariableImpl<T>*> buildTopologicalOrder(Variable<T> const& root) {
@@ -279,23 +399,10 @@ template <FloatingScalar T> [[nodiscard]] std::vector<VariableImpl<T>*> buildTop
 template <FloatingScalar T>
 [[nodiscard]] std::pair<std::vector<VariableImpl<T>*>, std::unordered_map<VariableImpl<T> const*, Variable<T>>>
 runReversePass(Variable<T> const& output, Variable<T> const& gradOutput, bool createGraph) {
-    if (!output.defined()) {
-        throw std::invalid_argument("autograd reverse pass requires a defined output Variable");
-    }
+    validateGradOutput(output, gradOutput);
 
-    Variable<T> seedGrad;
-    if (!gradOutput.defined()) {
-        if (output.numel() != 1) {
-            throw std::invalid_argument("Implicit gradient creation requires a 0-D or single-element scalar output; "
-                                        "pass an explicit gradOutput matching output shape");
-        }
-        seedGrad = Variable<T>::constant(Tensor<T>::ones(output.shape()));
-    } else {
-        if (gradOutput.shape() != output.shape()) {
-            throw std::invalid_argument("gradOutput shape does not match output shape");
-        }
-        seedGrad = gradOutput;
-    }
+    Variable<T> seedGrad = gradOutput.defined() ? (createGraph ? gradOutput : gradOutput.detach())
+                                                : Variable<T>::constant(Tensor<T>::ones(output.shape()));
 
     auto topo = buildTopologicalOrder(output);
     std::unordered_map<VariableImpl<T> const*, Variable<T>> gradMap;
@@ -313,6 +420,16 @@ runReversePass(Variable<T> const& output, Variable<T> const& gradOutput, bool cr
 
         const Variable<T> upstream = gradIt->second;
         auto const& gradFn = *node->gradFn;
+        if (gradFn.inputVersions.size() == gradFn.inputs.size()) {
+            for (std::size_t i = 0; i < gradFn.inputs.size(); ++i) {
+                auto const& parent = gradFn.inputs[i];
+                if (parent.defined() && parent.version() != gradFn.inputVersions[i]) {
+                    throw std::runtime_error("autograd: input " + std::to_string(i) + " of '" + gradFn.name +
+                                             "' was modified in-place after forward pass; cannot compute gradient");
+                }
+            }
+        }
+
         std::vector<Variable<T>> inputGrads = gradFn.backwardFn(upstream);
         if (inputGrads.size() != gradFn.inputs.size()) {
             throw std::runtime_error("GradFn '" + gradFn.name + "' returned " + std::to_string(inputGrads.size()) +
@@ -351,15 +468,15 @@ runReversePass(Variable<T> const& output, Variable<T> const& gradOutput, bool cr
  */
 template <FloatingScalar T>
 [[nodiscard]] std::vector<Variable<T>> grad(Variable<T> const& output, std::span<Variable<T> const> inputs,
-                                            Variable<T> const& gradOutput = {}, bool createGraph = false,
-                                            bool allowUnused = false) {
-    if (inputs.empty()) {
-        return {};
-    }
+                                            Variable<T> const& gradOutput, bool createGraph, bool allowUnused) {
+    details::validateGradOutput(output, gradOutput);
     for (auto const& inp : inputs) {
         if (!inp.defined()) {
             throw std::invalid_argument("autograd::grad received an undefined input Variable");
         }
+    }
+    if (inputs.empty()) {
+        return {};
     }
     if (!output.requiresGrad()) {
         if (!allowUnused) {
@@ -415,13 +532,16 @@ template <FloatingScalar T>
     return grad(output, std::span<Variable<T> const>(arr), gradOutput, createGraph, allowUnused).front();
 }
 
-template <FloatingScalar NumericType>
-void Variable<NumericType>::backward(Variable const& gradOutput, bool createGraph) const {
+template <FloatingScalar NumericType> void Variable<NumericType>::backward(Variable const& gradOutput) const {
     requireDefined();
     if (!mImpl->requiresGrad) {
         throw std::runtime_error("Cannot call backward() on a Variable that does not require gradients");
     }
-    auto [topo, gradMap] = details::runReversePass(*this, gradOutput, createGraph);
+    auto [topo, gradMap] = details::runReversePass(*this, gradOutput, /*createGraph=*/false);
+
+    // Prepare all leaf gradient updates before mutating any node->grad (strong exception safety).
+    std::vector<std::pair<ImplType*, TensorType>> updates;
+    updates.reserve(topo.size());
     for (auto* node : topo) {
         if (!node->requiresGrad || node->gradFn != nullptr) {
             continue;
@@ -431,10 +551,17 @@ void Variable<NumericType>::backward(Variable const& gradOutput, bool createGrap
             continue;
         }
         if (!node->grad.has_value()) {
-            node->grad = it->second.data().clone();
+            updates.emplace_back(node, it->second.data().clone());
         } else {
-            node->grad = nnet::add(*node->grad, it->second.data());
+            if (node->grad->shape() != it->second.shape()) {
+                throw std::runtime_error("Variable::backward: accumulated .grad() shape does not match leaf shape; "
+                                         "call zeroGrad() after reshaping a leaf Variable");
+            }
+            updates.emplace_back(node, nnet::add(*node->grad, it->second.data()));
         }
+    }
+    for (auto& [node, newGrad] : updates) {
+        node->grad = std::move(newGrad);
     }
 }
 
@@ -444,16 +571,12 @@ namespace details {
 /// Defined in variable.hpp so variable.hpp remains completely standalone even without autograd-ops.hpp.
 template <FloatingScalar T>
 [[nodiscard]] inline Variable<T> addVarsInternal(Variable<T> const& a, Variable<T> const& b) {
-    Tensor<T> outData = nnet::add(a.data(), b.data());
-    if (!isGradEnabled() || (!a.requiresGrad() && !b.requiresGrad())) {
-        return Variable<T>::constant(std::move(outData));
+    if (a.shape() != b.shape()) {
+        throw std::invalid_argument("autograd internal gradient accumulation shape mismatch");
     }
-    auto fn = std::make_shared<GradFn<T>>(GradFn<T>{
-        .name = "AddAccumulate",
-        .inputs = {a, b},
-        .backwardFn = [](Variable<T> const& gradOut) -> std::vector<Variable<T>> { return {gradOut, gradOut}; },
-    });
-    return Variable<T>::makeNode(std::move(outData), std::move(fn));
+    Tensor<T> outData = nnet::add(a.data(), b.data());
+    return applyCustomOp<T>("AddAccumulate", {a, b}, std::move(outData),
+                            [](Variable<T> const& gradOut) -> std::vector<Variable<T>> { return {gradOut, gradOut}; });
 }
 
 } // namespace details

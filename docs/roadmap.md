@@ -58,7 +58,7 @@ The v2.0 design assumes:
 2. **Reverse-Mode Autodiff Engine (Dynamic Tape / DAG) *(implemented — Phase 5B-1)*:**
    - Differentiable `autograd::Variable<T>` handle wrapping `Tensor<T>` ([source/nnet/autograd/variable.hpp](../source/nnet/autograd/variable.hpp), [autograd-ops.hpp](../source/nnet/autograd/autograd-ops.hpp)), with iterative reverse topological sort (`backward()` and non-mutating functional `autograd::grad(...)`) and thread-local RAII `NoGradGuard`.
    - Full differentiable coverage across broadcasted arithmetic, unary activations, reductions, views/slices/concat/stack, axis `softmax`/`logSoftmax`, batched `matmul`, differentiable `einsum`, and dual `im2col`/`col2im`.
-   - Custom VJP / implicit adjoint API (`applyCustomOp` in [custom-op.hpp](../source/nnet/autograd/custom-op.hpp)), including fused `logSoftmaxCrossEntropy` and implicit dense linear-system adjoint `linearSolve(A, b)`.
+   - Custom VJP / implicit adjoint API (`applyCustomOp` in [variable.hpp](../source/nnet/autograd/variable.hpp)), plus built-in fused `logSoftmaxCrossEntropy` and implicit dense linear-system adjoint `linearSolve(A, b)` ([custom-op.hpp](../source/nnet/autograd/custom-op.hpp)).
    - Higher-order differentiation (`createGraph = true`) verified via exact 2nd/3rd derivatives, 2-D PDE Laplacians $\nabla^2 u$, and automated `gradCheck` / `gradGradCheck` ([grad-check.hpp](../source/nnet/autograd/grad-check.hpp)).
 3. **Composable `Module` Layer *(planned — Phase 5B-2)*:**
    - `Linear`, `LayerNorm`, `Conv2D`, `MultiHeadAttention`, `ResidualBlock`, and custom domain operators become concise compositions of differentiable `Tensor` ops, while retaining `namedParameters()`, `buffers()`, and Safetensors checkpointing.
